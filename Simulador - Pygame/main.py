@@ -1,1140 +1,642 @@
-# >>> SIMULADOR ATUALIZADO (WF-SLAM + steppers não-bloqueantes + colisor duro + HP JSON) <<<
+# -*- coding: utf-8 -*-
+"""
+Simulador Pygame com:
+- Geração (Prim/Kruskal/Growing-Tree) corrigida e compatível com paredes R/D
+- Painel lateral com posição, direção e sensores + barras visuais no robô
+- Botão 'Mostrar Caminho Ideal'
+- Execução animada: manual | automatico | nn-filter
+  -> O planejador selecionado (DFS/BFS/A*/Wavefront) propõe a ação a cada passo
+  -> O NN Filter (se carregado) aceita/recusa; tudo é animado passo-a-passo
+  -> Mostra overlay da rota proposta pelo planejador no passo corrente
+- Log em 'Simulador - Pygame/resultados.csv'
+"""
 
+import os, time, csv, random, heapq, json
 import pygame
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
 from include.labirinto import Labirinto
-from include.robo import Robo
-import os
-import csv
-import time
-import random
-import json
-from collections import deque
-import heapq
+from include.robo import Robo, A_FRENTE, A_ESQ, A_DIR, A_TRAS
 
-# =============================================
-# CONFIGURAÇÕES DO JOGO
-# =============================================
-
-# Dimensões da janela principal e dos painéis laterais
+# ================= UI / Layout =================
 LARGURA, ALTURA = 750, 750
-LARGURA_INFO = 210           # painel “Informações & Ações”
-LARGURA_HP   = 200           # painel “Parâmetros” (extra à direita)
+LARGURA_INFO = 220     # painel esquerdo (infos/botões)
+LARGURA_HP   = 220     # painel direito (parâmetros)
+LINHAS, COLUNAS = 25, 25
+CELL = min(LARGURA // COLUNAS, ALTURA // LINHAS)
 
-# Tamanho do labirinto (em células)
-LINHAS, COLUNAS = 10, 10
+BRANCO=(255,255,255); PRETO=(0,0,0); CINZA=(205,205,205)
+AZUL=(50,100,255); AZUL2=(90,140,255); VERDE=(40,180,80); VERM=(230,60,60)
+VISITADO_T=(0,160,255,80); FRONTEIRA_T=(255,215,0,120); CAMINHO_T=(150,50,255,130)
+IDEAL_T=(255,0,0,110); PROPOSTA_T=(255,215,0,100)
+A_NAMES = ['FRENTE','ESQ','DIR','TRAS']
 
-# Tamanho de cada célula (ajustado para caber na janela)
-TAMANHO_CELULA = min(LARGURA // COLUNAS, ALTURA // LINHAS)
+# ================= NN Filter =================
+class NNFilter(nn.Module):
+    def __init__(self, patch_channels=3, patch_size=9, tab_in=4+1+4+16, hidden=128):
+        """
+        tab_in:
+          - 4 one-hot ação sugerida pelo planejador
+          - 1 delta_dist (normalizado)
+          - 4 orientação one-hot
+          - 16 histórico (k=4 ações one-hot concatenadas)
+        """
+        super().__init__()
+        self.cnn = nn.Sequential(
+            nn.Conv2d(patch_channels,16,3,padding=1), nn.ReLU(),
+            nn.Conv2d(16,32,3,padding=1), nn.ReLU(),
+        )
+        feat_cnn = 32*patch_size*patch_size
+        self.mlp_tab = nn.Sequential(
+            nn.Linear(tab_in,64), nn.ReLU(),
+            nn.Linear(64,64), nn.ReLU()
+        )
+        self.fc = nn.Sequential(
+            nn.Linear(feat_cnn+64, hidden), nn.ReLU(), nn.Dropout(0.1),
+            nn.Linear(hidden, 4)
+        )
+    def forward(self, patch, tab):
+        x1 = self.cnn(patch).flatten(1)
+        x2 = self.mlp_tab(tab)
+        z = torch.cat([x1,x2], dim=1)
+        return self.fc(z)
 
-# Paleta de cores
-BRANCO = (255, 255, 255)
-PRETO = (0, 0, 0)
-AZUL = (50, 100, 255)
-VERMELHO = (255, 0, 0)
-CINZA = (200, 200, 200)
-AZUL_CLARO = (100, 150, 255)
-VERMELHO_TRANSPARENTE = (255, 0, 0, 150)
-CAMINHO_T = (150, 50, 255, 130)
-VISITADO_T = (0, 160, 255, 80)
-FRONTEIRA_T = (255, 215, 0, 120)
-
-
-# =============================================
-# CLASSE PRINCIPAL DO SIMULADOR
-# =============================================
-
+# ================= Simulador =================
 class SimuladorLabirinto:
     def __init__(self):
         pygame.init()
-
-        # Estados base
-        self.algoritmo = 'prim'
-        self.algoritmos_opcoes = ['dfs', 'bfs', 'a*', 'wavefront']
-        self.algoritmo_solucao = 'dfs'
-
-        # Seed
-        self.seed_atual = None
-
-        # Janela (com painel extra)
         total_w = LARGURA + LARGURA_INFO + LARGURA_HP
         self.tela = pygame.display.set_mode((total_w, ALTURA))
-        pygame.display.set_caption("Labirinto com Robô")
+        pygame.display.set_caption("Labirinto — Busca + Filtro NN")
+        self.clock = pygame.time.Clock()
+        self.font = pygame.font.Font(None, 28)
+        self.font_t = pygame.font.Font(None, 36)
 
-        # Tempo e fontes
-        self.relogio = pygame.time.Clock()
-        self.fonte = pygame.font.Font(None, 28)
-        self.fonte_titulo = pygame.font.Font(None, 36)
-
-        # Pasta de dados
-        self.criar_pasta_dados()
-
-        # Cria labirinto e robô
-        self.labirinto = None
-        self.robo = None
-        self._paredes_set = set()  # cache para colisão dura
-        self.criar_novo_labirinto()
-        self.caminho_solucao = self.labirinto.resolver()
-
-        # Sidebars
-        self.scroll_offset = 0
-        self.panel_content_height = 0
-        self.button_rects = {}
-        # painel direito (parâmetros)
-        self.params_scroll = 0
-        self.params_content_height = 0
-        self.param_rects = {}
-
-        # Animação/Busca
-        self.animacao_gen = None
-        self.anim_path = []
-        self.passos_por_frame = 1
-        self.metricas = None
-
-        self.botoes_laterais = {}
-        self.labirinto.simulador = self
-        self.mostrar_caminho = False
+        # estado
+        self.alg_geracao = 'prim'                 # prim | kruskal | growing_tree
+        self.planejador = 'wavefront'             # dfs | bfs | a* | wavefront
+        self.modo_exec = 'manual'                 # manual | automatico | nn-filter
         self.show_waves = True
-        self.busca_visitados = set()
-        self.busca_fronteira = set()
+        self.mostrar_caminho = False
 
-        # Modo de controle inclui WF-SLAM
-        self.modo_controle = 'wf-slam'   # 'manual' | 'wf-slam' | 'nn' | 'dyna-q'
-        self.robo.control_mode = self.modo_controle
+        # mundo
+        self.lab = Labirinto(LINHAS, COLUNAS, self.alg_geracao)
+        self.robo = Robo(self.lab.inicio, self.lab)
+        self.caminho_ideal = self._resolver_ideal()
 
-        # steppers (treinos não-bloqueantes)
-        self.nn_stepper = None
-        self.dq_stepper = None
+        # protocolo (animação)
+        self.anim_gen = None
+        self.anim_path = []
+        self.busca_visitados=set()
+        self.busca_fronteira=set()
+        self.metricas=None
+        self.last_decision_info=None  # HUD NN
+        self.planner_overlay=[]       # rota proposta no passo corrente
 
-        # ----------- especificações dos controles do painel de parâmetros -----------
-        # (tipo, chave, min, max, step, label)
-        self.hp_specs_num = [
-            # Ruído
-            ('f', 'p_sensor_flip',   0.00, 0.50, 0.01,   'ruído sensor'),
-            ('f', 'p_slip_stay',     0.00, 0.80, 0.01,   'slip ficar'),
-            ('f', 'p_slip_turn',     0.00, 0.80, 0.01,   'slip virar'),
-            # Recompensas
-            ('f', 'reward_step',    -0.20, 0.10, 0.01,   'r passo'),
-            ('f', 'reward_wall',    -1.00, 0.00, 0.01,   'r parede'),
-            ('f', 'reward_goal',     0.10, 5.00, 0.10,   'r objetivo'),
-            ('f', 'reward_turn',    -0.10, 0.10, 0.01,   'r virar'),
-            ('f', 'revisit_penalty',-1.00, 0.00, 0.01,   'r revisita'),
-            # Execução (exploração visual)
-            ('f', 'epsilon_test',    0.00, 0.50, 0.01,   'ε execução'),
-            # NN (Wavefront)
-            ('i', 'nn_hidden',          8, 256,  8,      'NN hidden'),
-            ('f', 'nn_temperature',  0.00, 2.00, 0.05,   'NN temp'),
-            ('f', 'nn_epsilon',      0.00, 0.50, 0.01,   'NN ε'),
-            ('i', 'nn_epochs',          1, 200,  1,      'NN epochs'),
-            ('f', 'nn_lr',          0.0005, 0.5, 0.0005, 'NN lr'),
-            ('i', 'nn_batch',          16, 2048, 16,     'NN batch'),
-            ('i', 'nn_n_aug',           0,  20,  1,      'NN aug'),
-            # Dyna-Q
-            ('f', 'dq_epsilon',      0.00, 0.90, 0.01,   'DQ ε'),
-            ('f', 'dq_alpha',        0.01, 1.00, 0.01,   'DQ α'),
-            ('f', 'dq_gamma',        0.10, 0.999, 0.01,  'DQ γ'),
-            ('i', 'dq_planning',        0, 400,  5,      'DQ planning'),
-            ('i', 'dq_episodes',        1, 5000, 10,     'DQ ep train'),
-            ('i', 'dq_max_steps',      10, 10000, 10,    'DQ max steps'),
-            ('f', 'dyna_q_init',     0.00, 1.00, 0.01,   'DQ Q0'),
-        ]
-        # toggles (bool) do Robo
-        self.hp_specs_bool = [
-            ('rl_use_noisy_obs',      'obs ruidosa'),
-            ('use_wavefront_fallback','fallback WF'),
-            ('escape_when_blocked',   'escape bloqueio'),
-            ('debug_print',           'debug print'),
-        ]
-        # toggles do simulador
-        self.ui_bools = [
-            ('show_waves', 'mostrar ondas'),
-        ]
+        # resultados
+        os.makedirs(os.path.join('Simulador - Pygame','data'), exist_ok=True)
+        self.csv_path = os.path.join('Simulador - Pygame','resultados.csv')
+        if not os.path.exists(self.csv_path):
+            with open(self.csv_path,'w',newline='',encoding='utf-8') as f:
+                csv.writer(f).writerow(['timestamp','linhas','colunas','alg_geracao',
+                                        'planejador','modo','seed','sucesso','path_len',
+                                        'moves','dur_ms','p_sensor_flip','p_slip_stay','p_slip_turn'])
 
-        # defaults/compatibilidade
-        self._garantir_hp_defaults()
-
-    # ---------- Salvar/Carregar HP JSON ----------
-    @property
-    def _hp_json_path(self):
-        return os.path.join('Simulador - Pygame', 'models', 'hparams.json')
-
-    def save_hp_json(self):
-        os.makedirs(os.path.dirname(self._hp_json_path), exist_ok=True)
-        with open(self._hp_json_path, 'w', encoding='utf-8') as f:
-            json.dump(self.robo.hp, f, ensure_ascii=False, indent=2)
-        print(f"[HP] salvo em {self._hp_json_path}")
-
-    def load_hp_json(self):
-        path = self._hp_json_path
-        if not os.path.exists(path):
-            print(f"[HP] arquivo não encontrado: {path}")
-            return
-        try:
-            with open(path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-            # aplica apenas chaves conhecidas
-            apply = {k: v for k, v in data.items() if k in self.robo.hp}
-            self.robo.set_hparams(**apply)
-            print(f"[HP] carregado de {path}")
-        except Exception as e:
-            print(f"[HP] erro ao carregar {path}: {e}")
-
-    # ---------- Colisão dura (não atravessa paredes desenhadas) ----------
-    def _atualiza_cache_paredes(self):
-        # paredes: lista de (x, y, 'R' ou 'B')
-        self._paredes_set = set(tuple(p) for p in getattr(self.labirinto, 'paredes', []))
-
-    def _has_wall_between(self, a, b):
-        """Retorna True se houver um segmento de parede entre células adjacentes a e b."""
-        x1, y1 = a; x2, y2 = b
-        if abs(x1 - x2) + abs(y1 - y2) != 1:
-            # não são vizinhas; bloqueia por segurança
-            return True
-        S = self._paredes_set
-        if x1 == x2:
-            # movimento vertical
-            if y2 == y1 - 1:
-                # subindo: parede é o 'B' do bloco de cima (x, y-1)
-                return (x1, y2, 'B') in S
-            else:
-                # descendo: parede é o 'B' do bloco atual (x, y)
-                return (x1, y1, 'B') in S
-        else:
-            # movimento horizontal
-            if x2 == x1 + 1:
-                # indo à direita: parede é 'R' do bloco atual (x, y)
-                return (x1, y1, 'R') in S
-            else:
-                # indo à esquerda: parede é 'R' do bloco à esquerda (x-1, y)
-                return (x2, y2, 'R') in S
-
-    def _mover_seguro(self, cmd):
-        """Executa F/B respeitando o colisor de paredes desenhadas."""
-        pos0 = tuple(self.robo.posicao)
-        dir_ = self.robo.direcao
-        if cmd == 'F':
-            dx, dy = [(0,-1),(1,0),(0,1),(-1,0)][dir_]
-        elif cmd == 'B':
-            dx, dy = [ (0,1),(-1,0),(0,-1),(1,0)][dir_]
-        else:
-            # rotações não precisam de checagem
-            if cmd == 'L': self.robo.girar_esquerda()
-            elif cmd == 'R': self.robo.girar_direita()
-            return
-
-        alvo = (pos0[0] + dx, pos0[1] + dy)
-        if self._has_wall_between(pos0, alvo):
-            # parede: não chama mover(); fica parado
-            return
-        self.robo.mover('F' if cmd == 'F' else 'B')
-
-    # ---------- Defaults / compat ----------
-    def _garantir_hp_defaults(self):
-        defaults = {
-            'p_sensor_flip': 0.05, 'p_slip_stay': 0.10, 'p_slip_turn': 0.05,
-            'reward_step': -0.01, 'reward_wall': -0.20, 'reward_goal': 1.0,
-            'reward_turn': 0.0, 'revisit_penalty': -0.50,
-            'epsilon_test': 0.0,
-            'nn_hidden': 64, 'nn_temperature': 0.0, 'nn_epsilon': 0.0,
-            'nn_epochs': 20, 'nn_lr': 0.01, 'nn_batch': 256, 'nn_n_aug': 5,
-            'dq_epsilon': 0.30, 'dq_alpha': 0.50, 'dq_gamma': 0.99,
-            'dq_planning': 25, 'dq_episodes': 400, 'dq_max_steps': 1200,
-            'dyna_q_init': 0.30,
-            'rl_use_noisy_obs': True, 'use_wavefront_fallback': True,
-            'escape_when_blocked': True, 'debug_print': False,
-        }
-        if not hasattr(self.robo, 'hp'): self.robo.hp = {}
-        for k, v in defaults.items():
-            self.robo.hp.setdefault(k, v)
-        if not hasattr(self.robo, 'set_hparams'):
-            def _shp(**kw): self.robo.hp.update(kw)
-            self.robo.set_hparams = _shp
-        if not hasattr(self.robo, 'save_q'):
-            self.robo.save_q = lambda path=None: print("[DQ] save_q() indisponível.")
-        if not hasattr(self.robo, 'load_q'):
-            self.robo.load_q = lambda path=None: print("[DQ] load_q() indisponível.")
-
-    def criar_pasta_dados(self):
-        base = 'Simulador - Pygame'
-        data_dir = os.path.join(base, 'data')
-        if not os.path.exists(data_dir):
-            os.makedirs(data_dir)
-        csv_path = os.path.join(base, 'resolucoes.csv')
-        if not os.path.exists(csv_path):
-            with open(csv_path, 'w', newline='') as f:
-                csv.writer(f).writerow(['timestamp','linhas','colunas','alg_geracao','seed',
-                                        'metodo','sucesso','path_len','moves','dur_ms'])
-
-    # =============================================
-    # MÉTODOS DE RENDERIZAÇÃO
-    # =============================================
-
-    def desenhar_labirinto(self):
-        self.tela.fill(BRANCO)
-        self.desenhar_paredes()
-        self.desenhar_pontos_referencia()
-        self.desenhar_overlays_de_busca()
-        if self.mostrar_caminho:
-            self.desenhar_caminho_solucao()
-        self.robo.desenhar(self.tela, TAMANHO_CELULA)
-        self.desenhar_painel_lateral()
-        self.desenhar_painel_parametros()
-
-    def desenhar_paredes(self):
-        for x, y, direcao in self.labirinto.paredes:
-            if direcao == 'R':
-                pygame.draw.line(self.tela, PRETO,
-                                 ((x + 1) * TAMANHO_CELULA, y * TAMANHO_CELULA),
-                                 ((x + 1) * TAMANHO_CELULA, (y + 1) * TAMANHO_CELULA), 3)
-            else:
-                pygame.draw.line(self.tela, PRETO,
-                                 (x * TAMANHO_CELULA, (y + 1) * TAMANHO_CELULA),
-                                 ((x + 1) * TAMANHO_CELULA, (y + 1) * TAMANHO_CELULA), 3)
-        pygame.draw.rect(self.tela, PRETO, (0, 0, LARGURA, 5))
-        pygame.draw.rect(self.tela, PRETO, (0, ALTURA - 5, LARGURA, 5))
-        pygame.draw.rect(self.tela, PRETO, (0, 0, 5, ALTURA))
-        pygame.draw.rect(self.tela, PRETO, (LARGURA - 5, 0, 5, ALTURA))
-
-    def desenhar_pontos_referencia(self):
-        pygame.draw.rect(self.tela, AZUL,
-                         (self.labirinto.inicio[0] * TAMANHO_CELULA,
-                          self.labirinto.inicio[1] * TAMANHO_CELULA,
-                          TAMANHO_CELULA, TAMANHO_CELULA))
-        pygame.draw.rect(self.tela, VERMELHO,
-                         (self.labirinto.fim[0] * TAMANHO_CELULA,
-                          self.labirinto.fim[1] * TAMANHO_CELULA,
-                          TAMANHO_CELULA, TAMANHO_CELULA))
-
-    def desenhar_caminho_solucao(self):
-        for x, y in self.caminho_solucao:
-            s = pygame.Surface((TAMANHO_CELULA - 4, TAMANHO_CELULA - 4), pygame.SRCALPHA)
-            pygame.draw.rect(s, VERMELHO_TRANSPARENTE, (0, 0, TAMANHO_CELULA - 4, TAMANHO_CELULA - 4))
-            self.tela.blit(s, (x * TAMANHO_CELULA + 2, y * TAMANHO_CELULA + 2))
-
-    def desenhar_overlays_de_busca(self):
-        overlay = pygame.Surface((LARGURA, ALTURA), pygame.SRCALPHA)
-        if self.show_waves:
-            for (x, y) in getattr(self, 'busca_visitados', set()):
-                r = (x*TAMANHO_CELULA+2, y*TAMANHO_CELULA+2, TAMANHO_CELULA-4, TAMANHO_CELULA-4)
-                pygame.draw.rect(overlay, VISITADO_T, r)
-            for (x, y) in getattr(self, 'busca_fronteira', set()):
-                r = (x*TAMANHO_CELULA+2, y*TAMANHO_CELULA+2, TAMANHO_CELULA-4, TAMANHO_CELULA-4)
-                pygame.draw.rect(overlay, FRONTEIRA_T, r)
-        if self.anim_path:
-            for (x, y) in self.anim_path:
-                r = (x*TAMANHO_CELULA+2, y*TAMANHO_CELULA+2, TAMANHO_CELULA-4, TAMANHO_CELULA-4)
-                pygame.draw.rect(overlay, CAMINHO_T, r)
-        self.tela.blit(overlay, (0, 0))
-
-    def desenhar_painel_lateral(self):
-        """Painel esquerdo (Informações + Botões) com rolagem robusta."""
-        PAD = 14
-        GAP = 10
-        BTN_H = 40
-        BTN_R = 8
-        W = LARGURA_INFO
-        H_VIEW = ALTURA
-
-        # canvas alto fixo
-        PANEL_H = 4000
-        panel = pygame.Surface((W, PANEL_H), pygame.SRCALPHA)
-        panel.fill(CINZA)
-
-        def draw_text(txt, x, y, font=None, color=PRETO):
-            surf = (font or self.fonte).render(txt, True, color)
-            panel.blit(surf, (x, y))
-            return y + surf.get_height()
-
-        def draw_kv(label, value, x, y, val_color=(50, 50, 200)):
-            y = draw_text(label, x, y, self.fonte, PRETO)
-            y -= self.fonte.get_height()
-            lab_w = self.fonte.size(label)[0]
-            panel.blit(self.fonte.render(value, True, val_color), (x + lab_w + 8, y))
-            return y + self.fonte.get_height()
-
-        def draw_sensor_line(nome, status, x, y):
-            color = (255, 0, 0) if status else (0, 150, 0)
-            y = draw_text(f"{nome}:", x, y, self.fonte, PRETO)
-            y -= self.fonte.get_height()
-            lab_w = self.fonte.size(f"{nome}:")[0]
-            txt = "DETECTADO" if status else "LIVRE"
-            panel.blit(self.fonte.render(txt, True, color), (x + lab_w + 8, y))
-            return y + self.fonte.get_height()
-
-        def draw_button(x, y, w, h, text, active=False):
-            base = AZUL_CLARO if active else AZUL
-            pygame.draw.rect(panel, base, (x, y, w, h), border_radius=BTN_R)
-            pygame.draw.rect(panel, (255, 255, 255, 40), (x, y, w, h), width=2, border_radius=BTN_R)
-            txt_surf = self.fonte.render(text, True, BRANCO)
-            panel.blit(txt_surf, (x + 12, y + (h - txt_surf.get_height()) // 2))
-            return pygame.Rect(x, y, w, h)
-
-        # ---- conteúdo ----
-        y = PAD
-        y = draw_text("Informações", PAD, y, self.fonte_titulo, PRETO); y += GAP
-
-        y = draw_text("Estado do Robô:", PAD, y, self.fonte, PRETO)
-        direcoes = ['Cima', 'Direita', 'Baixo', 'Esquerda']
-        y = draw_kv("Direção", f"{direcoes[self.robo.direcao]}", PAD + 10, y)
-        y = draw_kv("Posição", f"{self.robo.posicao}", PAD + 10, y)
-        y += GAP
-
-        self.robo.detectar_paredes()
-        det = self.robo.get_deteccoes()
-
-        y = draw_text("Sensores:", PAD, y, self.fonte, PRETO)
-        y = draw_sensor_line("Fre", det['frente'],   PAD + 10, y)
-        y = draw_sensor_line("Esq", det['esquerda'], PAD + 10, y)
-        y = draw_sensor_line("Dir", det['direita'],  PAD + 10, y)
-        y += GAP
-
-        y = draw_text("Controles:", PAD, y, self.fonte, PRETO)
-        y = draw_text("Setas: Mover",       PAD + 10, y, self.fonte, (100, 100, 100))
-        y = draw_text("ESQ/DIR: Girar",     PAD + 10, y, self.fonte, (100, 100, 100))
-        y = draw_text("Espaço: Caminho",    PAD + 10, y, self.fonte, (100, 100, 100))
-        y += GAP
-
-        # Botões
+        # UI
         self.button_rects = {}
-        x_btn = PAD
-        w_btn = W - PAD * 2
-
-        r1  = draw_button(x_btn, y, w_btn, BTN_H, "Mostrar Caminho", active=self.mostrar_caminho); y += BTN_H + 10
-        r2  = draw_button(x_btn, y, w_btn, BTN_H, "Novo Labirinto"); y += BTN_H + 10
-        r3  = draw_button(x_btn, y, w_btn, BTN_H, f"Algoritmo: {self.algoritmo}"); y += BTN_H + 10
-        r4  = draw_button(x_btn, y, w_btn, BTN_H, "Salvar Labirinto"); y += BTN_H + 10
-        r5  = draw_button(x_btn, y, w_btn, BTN_H, "Carregar Labirinto"); y += BTN_H + 10
-        r6  = draw_button(x_btn, y, w_btn, BTN_H, f"Método: {self.algoritmo_solucao}"); y += BTN_H + 10
-        r7  = draw_button(x_btn, y, w_btn, BTN_H, "Iniciar Resolução"); y += BTN_H + 10
-        r8  = draw_button(x_btn, y, w_btn, BTN_H, f"Modo: {self.modo_controle}"); y += BTN_H + 10
-        r9  = draw_button(x_btn, y, w_btn, BTN_H,
-                          "Parar NN (WF-local)" if self.nn_stepper else "Treinar NN (WF-local)",
-                          active=bool(self.nn_stepper)); y += BTN_H + 10
-        r10 = draw_button(x_btn, y, w_btn, BTN_H,
-                          "Parar Dyna-Q" if self.dq_stepper else "Treinar Dyna-Q",
-                          active=bool(self.dq_stepper)); y += BTN_H + 10
-        r11 = draw_button(x_btn, y, w_btn, BTN_H, "Executar Política"); y += BTN_H + 10
-
-        # altura real do conteúdo
-        self.panel_content_height = y + PAD
-        max_scroll = max(0, self.panel_content_height - H_VIEW)
-        self.scroll_offset = max(0, min(self.scroll_offset, max_scroll))
-
-        # blit com recorte
-        view_rect = pygame.Rect(0, self.scroll_offset, W, H_VIEW)
-        self.tela.blit(panel, (LARGURA, 0), area=view_rect)
-
-        # mapeia retângulos dos botões para coordenadas de tela
-        def to_screen(rect_on_panel):
-            return pygame.Rect(rect_on_panel.x + LARGURA,
-                               rect_on_panel.y - self.scroll_offset,
-                               rect_on_panel.width,
-                               rect_on_panel.height)
-
-        self.button_rects = {
-            'caminho': to_screen(r1),
-            'novo': to_screen(r2),
-            'algoritmo': to_screen(r3),
-            'salvar': to_screen(r4),
-            'carregar': to_screen(r5),
-            'metodo': to_screen(r6),
-            'iniciar': to_screen(r7),
-            'modo': to_screen(r8),
-            'train_nn': to_screen(r9),
-            'train_dq': to_screen(r10),
-            'exec_policy': to_screen(r11),
-        }
-
-        # barra de rolagem
-        if max_scroll > 0:
-            bar_w = 6
-            bar_x = LARGURA + W - bar_w - 3
-            ratio = H_VIEW / self.panel_content_height
-            bar_h = max(30, int(H_VIEW * ratio))
-            bar_y = int((H_VIEW - bar_h) * (self.scroll_offset / max_scroll))
-            pygame.draw.rect(self.tela, (180, 180, 180), (bar_x, 3, bar_w, H_VIEW - 6), border_radius=3)
-            pygame.draw.rect(self.tela, (120, 120, 120), (bar_x, bar_y + 3, bar_w, bar_h), border_radius=3)
-
-    # ---------- Painel de Parâmetros (com scroll) ----------
-    def desenhar_painel_parametros(self):
-        PAD = 12
-        LINE_H = 24
-        BTN_W = 22
-        W = LARGURA_HP
-        H_VIEW = ALTURA
-
         self.param_rects = {}
-
-        panel = pygame.Surface((W, 5000), pygame.SRCALPHA)
-        panel.fill((185, 185, 185))
-
-        def txt(s, x, y, big=False, color=PRETO):
-            f = self.fonte_titulo if big else self.fonte
-            r = f.render(s, True, color)
-            panel.blit(r, (x, y))
-            return y + r.get_height()
-
-        def section_header(name, y):
-            return txt(name, PAD, y, color=(20,20,20))
-
-        def to_screen_right(rect_on_panel):
-            return pygame.Rect(
-                LARGURA + LARGURA_INFO + rect_on_panel.x,
-                rect_on_panel.y - self.params_scroll,
-                rect_on_panel.w, rect_on_panel.h
-            )
-
-        def draw_num_row(y, label, key, v, vmin, vmax, step):
-            y_lbl = txt(label, PAD, y)
-            val_str = f"{v:.3f}" if isinstance(v, float) else str(int(v))
-            val_surf = self.fonte.render(val_str, True, (30, 30, 120))
-            panel.blit(val_surf, (PAD, y_lbl))
-            bx = W - PAD - BTN_W*2 - 6
-            minus = pygame.Rect(bx, y_lbl, BTN_W, LINE_H)
-            plus  = pygame.Rect(bx + BTN_W + 6, y_lbl, BTN_W, LINE_H)
-            pygame.draw.rect(panel, AZUL, minus, border_radius=6)
-            pygame.draw.rect(panel, AZUL, plus,  border_radius=6)
-            panel.blit(self.fonte.render("–", True, BRANCO), (minus.x + 7, minus.y + 2))
-            panel.blit(self.fonte.render("+", True, BRANCO), (plus.x  + 7, plus.y  + 2))
-            self.param_rects[('num-', key)] = to_screen_right(minus)
-            self.param_rects[('num+', key)] = to_screen_right(plus)
-            return y_lbl + LINE_H + 6
-
-        def draw_bool_row(y, label, key, val):
-            box = pygame.Rect(W - PAD - 26, y + 2, 24, 24)
-            pygame.draw.rect(panel, (160,160,160), box, border_radius=6)
-            pygame.draw.rect(panel, (60,180,80) if val else (200,200,200),
-                             box.inflate(-4,-4), border_radius=4)
-            self.param_rects[('bool', key)] = to_screen_right(box)
-            y = txt(label, PAD, y+2)
-            return y + 2
-
-        y = txt("Parâmetros", PAD, 12, big=True); y += 6
-
-        # RUÍDO
-        y = section_header("Ruído", y)
-        for typ,key,vmin,vmax,step,label in self.hp_specs_num[:3]:
-            y = draw_num_row(y, label, key, self.robo.hp[key], vmin, vmax, step)
-
-        # RECOMPENSAS
-        y += 4; y = section_header("Recompensas", y)
-        for typ,key,vmin,vmax,step,label in self.hp_specs_num[3:8]:
-            y = draw_num_row(y, label, key, self.robo.hp[key], vmin, vmax, step)
-
-        # EXECUÇÃO
-        y += 4; y = section_header("Execução", y)
-        spec = next(s for s in self.hp_specs_num if s[1]=='epsilon_test')
-        y = draw_num_row(y, 'ε execução', 'epsilon_test', self.robo.hp['epsilon_test'], spec[2], spec[3], spec[4])
-
-        # TOGGLES
-        y += 4; y = section_header("Toggles", y)
-        for key,label in self.hp_specs_bool:
-            y = draw_bool_row(y, label, key, bool(self.robo.hp[key]))
-        for key,label in self.ui_bools:
-            y = draw_bool_row(y, label, key, bool(getattr(self, key)))
+        self.left_scroll=0; self.right_scroll=0
+        self.left_h=0; self.right_h=0
 
         # NN
-        y += 4; y = section_header("NN", y)
-        for typ,key,vmin,vmax,step,label in [t for t in self.hp_specs_num if t[1] in
-                                             ('nn_hidden','nn_temperature','nn_epsilon','nn_epochs','nn_lr','nn_batch','nn_n_aug')]:
-            y = draw_num_row(y, label, key, self.robo.hp[key], vmin, vmax, step)
+        self.nn=None; self.nn_conf_threshold=0.50
+        self.hist_queue=[np.zeros(4,np.float32) for _ in range(4)]
 
-        # DYNA-Q
-        y += 4; y = section_header("Dyna-Q", y)
-        for typ,key,vmin,vmax,step,label in [t for t in self.hp_specs_num if t[1] in
-                                             ('dq_epsilon','dq_alpha','dq_gamma','dq_planning','dq_episodes','dq_max_steps','dyna_q_init')]:
-            y = draw_num_row(y, label, key, self.robo.hp[key], vmin, vmax, step)
+        # seeds
+        self.seed_atual = random.randrange(1,2**31-1)
+        random.seed(self.seed_atual); np.random.seed(self.seed_atual)
 
-        # Botões utilitários
-        y += 8
-        btn_w = W - PAD*2
-        r_saveq = pygame.Rect(PAD, y, btn_w, 36); y += 36 + 6
-        r_loadq = pygame.Rect(PAD, y, btn_w, 36); y += 36 + 6
-        r_savehp = pygame.Rect(PAD, y, btn_w, 36); y += 36 + 6
-        r_loadhp = pygame.Rect(PAD, y, btn_w, 36); y += 36
-
-        for rect, label in [(r_saveq, "Salvar Q-table"),
-                            (r_loadq, "Carregar Q-table"),
-                            (r_savehp, "Salvar HP (JSON)"),
-                            (r_loadhp, "Carregar HP (JSON)")]:
-            pygame.draw.rect(panel, AZUL, rect, border_radius=8)
-            panel.blit(self.fonte.render(label, True, BRANCO), (rect.x+10, rect.y+6))
-
-        self.param_rects[('btn','save_q')]  = to_screen_right(r_saveq)
-        self.param_rects[('btn','load_q')]  = to_screen_right(r_loadq)
-        self.param_rects[('btn','save_hp')] = to_screen_right(r_savehp)
-        self.param_rects[('btn','load_hp')] = to_screen_right(r_loadhp)
-
-        self.params_content_height = y + 12
-        max_scroll = max(0, self.params_content_height - H_VIEW)
-        self.params_scroll = max(0, min(self.params_scroll, max_scroll))
-        view_rect = pygame.Rect(0, self.params_scroll, W, H_VIEW)
-        self.tela.blit(panel, (LARGURA + LARGURA_INFO, 0), area=view_rect)
-
-        if max_scroll > 0:
-            bar_w = 6
-            base_x = LARGURA + LARGURA_INFO
-            bar_x = base_x + W - bar_w - 3
-            ratio = H_VIEW / self.params_content_height
-            bar_h = max(30, int(H_VIEW * ratio))
-            bar_y = int((H_VIEW - bar_h) * (self.params_scroll / max_scroll))
-            pygame.draw.rect(self.tela, (180, 180, 180), (bar_x, 3, bar_w, H_VIEW - 6), border_radius=3)
-            pygame.draw.rect(self.tela, (120, 120, 120), (bar_x, bar_y + 3, bar_w, bar_h), border_radius=3)
-
-    # =============================================
-    # HELPERS DE MOVIMENTO / CAMINHO / LOG
-    # =============================================
-
-    def trocar_algoritmo_solucao(self):
-        opcoes = self.algoritmos_opcoes
-        idx = opcoes.index(self.algoritmo_solucao)
-        self.algoritmo_solucao = opcoes[(idx + 1) % len(opcoes)]
-
-    def _ordered_neighbors(self, node):
-        G = self.labirinto.get_grafo()
-        x, y = node
-        ordem = [(x, y - 1), (x + 1, y), (x, y + 1), (x - 1, y)]
-        return [v for v in ordem if v in G and G.has_edge(node, v)]
-
-    def _gen_caminhar_pelo_caminho(self, caminho):
-        if not caminho or len(caminho) < 2:
-            return
-        for i in range(1, len(caminho)):
-            x0, y0 = caminho[i - 1]
-            x1, y1 = caminho[i]
-            dx, dy = x1 - x0, y1 - y0
-            if dx == 1 and dy == 0:   desejada = 1
-            elif dx == -1 and dy == 0: desejada = 3
-            elif dx == 0 and dy == 1:  desejada = 2
-            else:                       desejada = 0
-            while self.robo.direcao != desejada:
-                self.robo.girar_direita()
-                yield
-            pos_antes = tuple(self.robo.posicao)
-            self._mover_seguro('F')
-            if self.metricas is not None and tuple(self.robo.posicao) != pos_antes:
-                self.metricas['moves'] += 1
-            yield
-
-    def _path_on_tree(self, parent, a, b):
-        def lineage(v):
-            seq = [v]
-            while parent.get(seq[-1]) is not None:
-                seq.append(parent[seq[-1]])
-            return seq
-        la = lineage(a)
-        lb = lineage(b)
-        set_lb = set(lb)
-        lca = next(v for v in la if v in set_lb)
-        ia = la.index(lca)
-        ib = lb.index(lca)
-        up = la[:ia + 1]
-        down = list(reversed(lb[:ib]))
-        return up + down
-
-    def _finalizar_com_caminho(self, parent, destino):
-        caminho = []
-        cur = destino
-        while cur is not None:
-            caminho.append(cur)
-            cur = parent.get(cur)
-        caminho.reverse()
-        self.anim_path = caminho
-
-    def _registrar_resolucao_csv(self, sucesso: bool):
+    # ---------- util ideal ----------
+    def _resolver_ideal(self):
         try:
-            csv_path = os.path.join('Simulador - Pygame', 'resolucoes.csv')
-            dur_ms = None
-            moves = 0
-            if self.metricas:
-                moves = self.metricas.get('moves', 0)
-                if 't0' in self.metricas:
-                    dur_ms = int((time.perf_counter() - self.metricas['t0']) * 1000)
-            path_len = len(self.anim_path) - 1 if self.anim_path else -1
-            row = [
-                time.strftime('%Y-%m-%d %H:%M:%S'),
-                self.labirinto.linhas,
-                self.labirinto.colunas,
-                self.algoritmo,
-                self.seed_atual,
-                self.algoritmo_solucao,
-                int(bool(sucesso)),
-                path_len,
-                moves,
-                dur_ms if dur_ms is not None else ''
-            ]
-            with open(csv_path, 'a', newline='') as f:
-                csv.writer(f).writerow(row)
-            print(f"[LOG] Resolução registrada em {csv_path}: {row}")
-        except Exception as e:
-            print(f"Erro ao gravar CSV: {e}")
+            import networkx as nx
+            G=self.lab.get_grafo()
+            return nx.shortest_path(G, source=self.lab.inicio, target=self.lab.fim)
+        except Exception:
+            return []
 
-    # =============================================
-    # SOLVERS COM O ROBÔ SE MOVENDO
-    # =============================================
-
-    def _gen_dfs_robot(self):
-        G = self.labirinto.get_grafo()
-        inicio, fim = self.labirinto.inicio, self.labirinto.fim
-        visited = {inicio}
-        parent = {inicio: None}
-        stack = [inicio]
-        while stack:
-            atual = stack[-1]
-            if atual == fim:
-                self._finalizar_com_caminho(parent, fim)
-                return
-            prox = None
-            for v in self._ordered_neighbors(atual):
-                if v not in visited:
-                    prox = v
-                    break
-            if prox is not None:
-                yield from self._gen_caminhar_pelo_caminho([atual, prox])
-                visited.add(prox)
-                parent[prox] = atual
-                stack.append(prox)
-            else:
-                pai = parent[atual]
-                if pai is None:
-                    self._finalizar_com_caminho(parent, atual)
-                    return
-                yield from self._gen_caminhar_pelo_caminho([atual, pai])
-                stack.pop()
-
-    def _gen_executar_politica(self, max_steps=4000):
-        self.anim_path = []
-        self.robo.posicao = list(self.labirinto.inicio)
-        self.robo.direcao = 0
-        trilha = [tuple(self.robo.posicao)]
-        steps = 0
-        eps_exec = float(self.robo.hp.get('epsilon_test', 0.0))
-
-        while steps < max_steps and tuple(self.robo.posicao) != self.labirinto.fim:
-            if self.modo_controle == 'nn':
-                a = random.randint(0, 3) if random.random() < eps_exec else self.robo.acao_politica()
-            elif self.modo_controle == 'dyna-q':
-                s = self.robo._state_key()
-                if random.random() < eps_exec:
-                    a = random.randint(0, 3)
-                else:
-                    qs = [self.robo._q(s, ap) for ap in range(4)]
-                    mx = max(qs); cand = [i for i,v in enumerate(qs) if v == mx]
-                    a = random.choice(cand)
-            elif self.modo_controle == 'wf-slam':
-                # preferir método próprio do Robo, se existir
-                if hasattr(self.robo, 'acao_wavefront_slam') and callable(self.robo.acao_wavefront_slam):
-                    a = self.robo.acao_wavefront_slam()
-                else:
-                    # fallback: gradiente de onda global (ainda assim executado passo-a-passo)
-                    cur = tuple(self.robo.posicao)
-                    best, bestd, curd, dist = self.robo._wf_best_neighbor(cur)
-                    if best is None:
-                        a = 0  # tenta frente
-                    else:
-                        a = self.robo._action_to(cur, best)
-                        if hasattr(self.robo, '_is_action_safe') and not self.robo._is_action_safe(cur, a):
-                            a = 0
-            else:
-                return  # modo manual não executa política
-
-            if a == 0:   self._mover_seguro('F')
-            elif a == 1: self.robo.girar_esquerda()
-            elif a == 2: self.robo.girar_direita()
-            else:        self._mover_seguro('B')
-
-            pos = tuple(self.robo.posicao)
-            if not trilha or trilha[-1] != pos:
-                trilha.append(pos)
-            steps += 1
-            yield
-
-        self.anim_path = trilha
-
-    def _gen_bfs_robot(self):
-        G = self.labirinto.get_grafo()
-        inicio, fim = self.labirinto.inicio, self.labirinto.fim
-        q = deque([inicio])
-        visited = {inicio}
-        parent = {inicio: None}
-        pos_atual = inicio
-        while q:
-            atual = q.popleft()
-            caminho = self._path_on_tree(parent, pos_atual, atual)
-            yield from self._gen_caminhar_pelo_caminho(caminho)
-            pos_atual = atual
-            if atual == fim:
-                self._finalizar_com_caminho(parent, fim)
-                return
-            for v in self._ordered_neighbors(atual):
-                if v not in visited:
-                    visited.add(v)
-                    parent[v] = atual
-                    q.append(v)
-            yield
-
-    def _gen_aestrela_robot(self):
-        G = self.labirinto.get_grafo()
-        inicio, fim = self.labirinto.inicio, self.labirinto.fim
-        def h(a, b): return abs(a[0]-b[0]) + abs(a[1]-b[1])
-        g = {inicio: 0}
-        parent = {inicio: None}
-        open_heap = [(h(inicio, fim), 0, inicio)]
-        in_open = {inicio}
-        closed = set()
-        pos_atual = inicio
-        while open_heap:
-            _, gcur, atual = heapq.heappop(open_heap)
-            if atual in closed: continue
-            in_open.discard(atual)
-            closed.add(atual)
-            caminho = self._path_on_tree(parent, pos_atual, atual)
-            yield from self._gen_caminhar_pelo_caminho(caminho)
-            pos_atual = atual
-            if atual == fim:
-                self._finalizar_com_caminho(parent, fim)
-                return
-            for v in self._ordered_neighbors(atual):
-                tent = gcur + 1
-                if tent < g.get(v, 1e9):
-                    g[v] = tent
-                    parent[v] = atual
-                    f = tent + h(v, fim)
-                    heapq.heappush(open_heap, (f, tent, v))
-                    in_open.add(v)
-            yield
-
-    def _gen_wavefront_robot(self):
-        G = self.labirinto.get_grafo()
-        inicio, fim = self.labirinto.inicio, self.labirinto.fim
-        dist = {fim: 0}
-        q = deque([fim])
-        self.busca_visitados.clear()
-        self.busca_fronteira.clear()
-        self.busca_fronteira.add(fim)
-
-        while q:
-            u = q.popleft()
-            self.busca_fronteira.discard(u)
-            self.busca_visitados.add(u)
-            yield
-            for v in G.neighbors(u):
-                if v not in dist:
-                    dist[v] = dist[u] + 1
-                    q.append(v)
-                    self.busca_fronteira.add(v)
-            yield
-
-        if inicio not in dist:
-            self.busca_visitados.clear()
-            self.busca_fronteira.clear()
-            return
-
-        self.busca_visitados.clear()
-        self.busca_fronteira.clear()
-
-        caminho = [inicio]
-        cur = inicio
-        while cur != fim:
-            best = None
-            bestd = 10**9
-            for v in G.neighbors(cur):
-                if v in dist and dist[v] < bestd:
-                    bestd = dist[v]; best = v
-            if best is None or dist.get(cur, 0) <= dist.get(best, 0):
-                break
-            yield from self._gen_caminhar_pelo_caminho([cur, best])
-            if tuple(self.robo.posicao) != best:
-                return
-            cur = best
-            caminho.append(cur)
-        self.anim_path = caminho
-
-    # =============================================
-    # CONTROLE DE RESOLUÇÃO
-    # =============================================
-
-    def iniciar_resolucao(self, algoritmo):
-        self.mostrar_caminho = False
-        self.anim_path = []
-        self.robo.posicao = list(self.labirinto.inicio)
-        self.robo.direcao = 0
-        self.metricas = {'moves': 0, 't0': time.perf_counter()}
-        area = self.labirinto.linhas * self.labirinto.colunas
-        self.passos_por_frame = max(1, min(12, area // 300 + 1))
-        alg = algoritmo.lower()
-        if alg == 'dfs':
-            self.animacao_gen = self._gen_dfs_robot()
-        elif alg == 'bfs':
-            self.animacao_gen = self._gen_bfs_robot()
-        elif alg in ('a*', 'aestrela', 'aestrela*'):
-            self.animacao_gen = self._gen_aestrela_robot()
-        elif alg == 'wavefront':
-            self.animacao_gen = self._gen_wavefront_robot()
-        else:
-            self.animacao_gen = self._gen_bfs_robot()
-
-    # =============================================
-    # GERAÇÃO, ARQUIVOS E ESTADO
-    # =============================================
-
-    def _novo_seed(self):
-        return random.SystemRandom().randrange(1, 2**31 - 1)
-
-    def criar_novo_labirinto(self, seed=None):
-        self.seed_atual = seed if seed is not None else self._novo_seed()
-        random.seed(self.seed_atual)
-        self.labirinto = Labirinto(LINHAS, COLUNAS, self.algoritmo)
-        self.labirinto.simulador = self
-        self.robo = Robo(self.labirinto.inicio, self.labirinto)
-        self._garantir_hp_defaults()
-        self._atualiza_cache_paredes()
-        self.caminho_solucao = self.labirinto.resolver()
-        self.animacao_gen = None
-        self.anim_path = []
-        self.metricas = None
-
-    def alternar_algoritmo(self):
-        if self.algoritmo == 'prim':
-            self.algoritmo = 'kruskal'
-        elif self.algoritmo == 'kruskal':
-            self.algoritmo = 'growingtree'
-        else:
-            self.algoritmo = 'prim'
-        self.criar_novo_labirinto()
-
-    def salvar_labirinto(self):
-        try:
-            arquivos = [f for f in os.listdir('Simulador - Pygame/data') if f.startswith('labirinto_')]
-            numero = len(arquivos) + 1
-            nome_arquivo = f"Simulador - Pygame/data/labirinto_{numero}.json"
-            self.labirinto.salvar_para_arquivo(nome_arquivo)
-            print(f"Labirinto salvo como {nome_arquivo} (seed={self.seed_atual})")
-        except Exception as e:
-            print(f"Erro ao salvar labirinto: {e}")
-
-    def carregar_labirinto(self):
-        try:
-            arquivos = [f for f in os.listdir('Simulador - Pygame/data') if f.startswith('labirinto_')]
-            if arquivos:
-                ultimo_arquivo = sorted(arquivos)[-1]
-                self.labirinto = Labirinto.carregar_de_arquivo(f"Simulador - Pygame/data/{ultimo_arquivo}")
-                self.robo = Robo(self.labirinto.inicio, self.labirinto)
-                self._garantir_hp_defaults()
-                self._atualiza_cache_paredes()
-                self.caminho_solucao = self.labirinto.resolver()
-                self.labirinto.simulador = self
-                self.seed_atual = None
-                self.animacao_gen = None
-                self.anim_path = []
-                self.metricas = None
-                print(f"Labirinto {ultimo_arquivo} carregado com sucesso!")
-        except Exception as e:
-            print(f"Erro ao carregar labirinto: {e}")
-
-    # =============================================
-    # EVENTOS / ENTRADAS
-    # =============================================
-
-    def tratar_eventos(self):
-        for evento in pygame.event.get():
-            if evento.type == pygame.QUIT:
-                return False
-
-            elif evento.type == pygame.KEYDOWN:
-                self.processar_teclado(evento)
-
-            elif evento.type == pygame.MOUSEBUTTONDOWN:
-                if evento.button == 1:
-                    self.processar_mouse(evento)
-                elif evento.button in (4, 5):
-                    mx, my = pygame.mouse.get_pos()
-                    delta = -40 if evento.button == 4 else 40
-                    if LARGURA < mx < LARGURA + LARGURA_INFO:
-                        max_scroll = max(0, self.panel_content_height - ALTURA)
-                        self.scroll_offset = max(0, min(max_scroll, self.scroll_offset + delta))
-                    elif mx >= LARGURA + LARGURA_INFO:
-                        max_ps = max(0, self.params_content_height - ALTURA)
-                        self.params_scroll = max(0, min(max_ps, self.params_scroll + delta))
-
-            elif evento.type == pygame.MOUSEWHEEL:
-                mx, my = pygame.mouse.get_pos()
-                delta = -evento.y * 40
-                if LARGURA < mx < LARGURA + LARGURA_INFO:
-                    max_scroll = max(0, self.panel_content_height - ALTURA)
-                    self.scroll_offset = max(0, min(max_scroll, self.scroll_offset + delta))
-                elif mx >= LARGURA + LARGURA_INFO:
-                    max_ps = max(0, self.params_content_height - ALTURA)
-                    self.params_scroll = max(0, min(max_ps, self.params_scroll + delta))
-
+    # ---------- util NN ----------
+    def _nn_load(self, path=None):
+        if path is None:
+            path = os.path.join('Simulador - Pygame','models','nn_filter.pth')
+            if not os.path.exists(path):
+                path = os.path.join('models','nn_filter.pth')
+        if not os.path.exists(path):
+            print(f"[NN] pesos não encontrados: {path}")
+            return False
+        self.nn = NNFilter()
+        sd = torch.load(path, map_location='cpu')
+        self.nn.load_state_dict(sd, strict=True)
+        self.nn.eval()
+        print(f"[NN] carregado: {path}")
         return True
 
-    def processar_teclado(self, evento):
-        if evento.key == pygame.K_LEFT:
+    def _build_features(self):
+        patch = self.robo.patch_9x9_triclasse()  # [3,9,9]
+        patch_t = torch.from_numpy(patch).unsqueeze(0).float()
+
+        a_sug, delta = self.robo.sugestao_por_planner(self.planejador)
+        oh_sug = np.zeros(4,np.float32); oh_sug[a_sug]=1.0
+        oh_dir = np.zeros(4,np.float32); oh_dir[self.robo.direcao]=1.0
+        hist = np.concatenate(self.hist_queue,axis=0).astype(np.float32)
+
+        tab = np.concatenate([oh_sug, np.array([delta],np.float32), oh_dir, hist], axis=0)
+        tab_t = torch.from_numpy(tab).unsqueeze(0).float()
+        return patch_t, tab_t, int(a_sug)
+
+    def _nn_decide(self):
+        # fallback = planejador selecionado
+        a_fallback, _ = self.robo.sugestao_por_planner(self.planejador)
+        if self.nn is None:
+            # sem pesos -> não deve rodar; função só usada com checagem externa
+            return a_fallback, {'conf':0.0, 'fallback':True, 'sug':a_fallback}
+        with torch.no_grad():
+            patch, tab, sug = self._build_features()
+            logits = self.nn(patch, tab)
+            probs = torch.softmax(logits, dim=1)[0].cpu().numpy()
+            a = int(probs.argmax()); conf=float(probs.max())
+        fb = conf < self.nn_conf_threshold
+        if fb: a = a_fallback
+        return a, {'conf':conf, 'fallback':fb, 'sug':a_fallback}
+
+    # ---------- geração/estado ----------
+    def _novo_lab(self):
+        self.lab = Labirinto(LINHAS, COLUNAS, self.alg_geracao)
+        self.robo = Robo(self.lab.inicio, self.lab)
+        self.caminho_ideal = self._resolver_ideal()
+        self.anim_gen=None; self.anim_path=[]; self.busca_visitados.clear(); self.busca_fronteira.clear()
+        self.metricas=None; self.last_decision_info=None
+        self.hist_queue=[np.zeros(4,np.float32) for _ in range(4)]
+        self.planner_overlay=[]
+
+    def _alternar_alg(self):
+        order=['prim','kruskal','growing_tree']
+        self.alg_geracao = order[(order.index(self.alg_geracao)+1)%len(order)]
+        self._novo_lab()
+
+    def _alternar_planejador(self):
+        order=['dfs','bfs','a*','wavefront']
+        self.planejador = order[(order.index(self.planejador)+1)%len(order)]
+
+    def _alternar_modo(self):
+        order=['manual','automatico','nn-filter']
+        self.modo_exec = order[(order.index(self.modo_exec)+1)%len(order)]
+
+    # ---------- helpers de movimento ----------
+    def _mover_seguro(self, cmd):
+        pos0 = tuple(self.robo.posicao)
+        if cmd=='F':
+            self.robo.mover('F')
+        elif cmd=='B':
+            self.robo.mover('B')
+        elif cmd=='L':
             self.robo.girar_esquerda()
-            print(self.robo.get_estado())
-        elif evento.key == pygame.K_RIGHT:
+        elif cmd=='R':
             self.robo.girar_direita()
-            print(self.robo.get_estado())
-        elif evento.key == pygame.K_UP:
-            self._mover_seguro('F')
-        elif evento.key == pygame.K_DOWN:
-            self._mover_seguro('B')
-        elif evento.key == pygame.K_SPACE:
-            self.mostrar_caminho = not self.mostrar_caminho
+        if self.metricas and tuple(self.robo.posicao)!=pos0:
+            self.metricas['moves']+=1
 
-    def _hp_clamp_round(self, v, vmin, vmax, step, is_float):
-        v = max(vmin, min(vmax, v))
-        if is_float:
-            k = round((v - vmin) / step)
-            v = vmin + k * step
-            v = float(f"{v:.6f}")
+    # ---------- protocolo de busca (animação) ----------
+    def iniciar_protocolo(self):
+        self.anim_path=[]; self.busca_visitados.clear(); self.busca_fronteira.clear()
+        self.robo.posicao=list(self.lab.inicio); self.robo.direcao=0
+        self.metricas={'moves':0,'t0':time.perf_counter()}
+        if self.planejador=='dfs':
+            self.anim_gen = self._gen_dfs()
+        elif self.planejador=='bfs':
+            self.anim_gen = self._gen_bfs()
+        elif self.planejador in ('a*','aestrela','aestrela*'):
+            self.anim_gen = self._gen_astar()
         else:
-            v = int(v)
-        return v
+            self.anim_gen = self._gen_wavefront()
 
-    def processar_mouse(self, evento=None):
-        pos = pygame.mouse.get_pos()
-        # Clique no painel esquerdo
-        if LARGURA < pos[0] < LARGURA + LARGURA_INFO and self.button_rects:
-            if self.button_rects['caminho'].collidepoint(pos):
-                self.mostrar_caminho = not self.mostrar_caminho
-            elif self.button_rects['novo'].collidepoint(pos):
-                self.criar_novo_labirinto()
-            elif self.button_rects['algoritmo'].collidepoint(pos):
-                self.alternar_algoritmo()
-            elif self.button_rects['salvar'].collidepoint(pos):
-                self.salvar_labirinto()
-            elif self.button_rects['carregar'].collidepoint(pos):
-                self.carregar_labirinto()
-            elif self.button_rects['metodo'].collidepoint(pos):
-                self.trocar_algoritmo_solucao()
-            elif self.button_rects['iniciar'].collidepoint(pos):
-                self.iniciar_resolucao(self.algoritmo_solucao)
-            elif self.button_rects['modo'].collidepoint(pos):
-                modos = ['manual', 'wf-slam', 'nn', 'dyna-q']
-                i = modos.index(self.modo_controle) if self.modo_controle in modos else 0
-                self.modo_controle = modos[(i+1) % len(modos)]
-                self.robo.control_mode = self.modo_controle
-            elif self.button_rects['train_nn'].collidepoint(pos):
-                # toggle treino NN (WF-local) como stepper
-                if self.nn_stepper is None:
-                    print("[NN] Iniciando treino (WF-local) em modo não-bloqueante...")
-                    stepper = getattr(self.robo, 'treinar_nn_wavefront_stepper', None)
-                    if callable(stepper):
-                        self.nn_stepper = stepper()  # generator
+    def _ordered_neighbors(self, u):
+        G = self.lab.get_grafo()
+        x,y = u
+        ordem = [(x,y-1),(x+1,y),(x,y+1),(x-1,y)]
+        return [v for v in ordem if v in G and G.has_edge(u,v)]
+
+    def _gen_caminho(self, caminho):
+        if not caminho or len(caminho)<2: return
+        for i in range(1,len(caminho)):
+            x0,y0 = caminho[i-1]; x1,y1=caminho[i]
+            dx,dy = x1-x0, y1-y0
+            if   dx==1 and dy==0:  desej=1
+            elif dx==-1 and dy==0: desej=3
+            elif dx==0 and dy==1:  desej=2
+            else:                   desej=0
+            while self.robo.direcao!=desej:
+                self._mover_seguro('R'); yield
+            self._mover_seguro('F'); yield
+
+    def _finaliza_anim(self, parent, destino):
+        path=[]; cur=destino
+        while cur is not None:
+            path.append(cur); cur=parent.get(cur)
+        path.reverse()
+        self.anim_path=path
+
+    def _path_parent(self, parent, a, b):
+        def lineage(v):
+            seq=[v]
+            while parent.get(seq[-1]) is not None: seq.append(parent[seq[-1]])
+            return seq
+        la=lineage(a); lb=lineage(b); set_lb=set(lb)
+        lca=next(v for v in la if v in set_lb)
+        ia=la.index(lca); ib=lb.index(lca)
+        up=la[:ia+1]; down=list(reversed(lb[:ib]))
+        return up+down
+
+    # ----- DFS -----
+    def _gen_dfs(self):
+        G=self.lab.get_grafo()
+        s=self.lab.inicio; t=self.lab.fim
+        visited={s}; parent={s:None}; stack=[s]
+        while stack:
+            u=stack[-1]
+            if u==t: self._finaliza_anim(parent,t); return
+            nxt=None
+            for v in self._ordered_neighbors(u):
+                if v not in visited:
+                    nxt=v; break
+            if nxt is not None:
+                yield from self._gen_caminho([u,nxt])
+                visited.add(nxt); parent[nxt]=u; stack.append(nxt)
+            else:
+                pai=parent[u]
+                if pai is None: self._finaliza_anim(parent,u); return
+                yield from self._gen_caminho([u,pai]); stack.pop()
+
+    # ----- BFS -----
+    def _gen_bfs(self):
+        from collections import deque
+        G=self.lab.get_grafo()
+        s=self.lab.inicio; t=self.lab.fim
+        q=deque([s]); visited={s}; parent={s:None}
+        while q:
+            u=q.popleft()
+            caminho = self._path_parent(parent, tuple(self.robo.posicao), u)
+            yield from self._gen_caminho(caminho)
+            if u==t: self._finaliza_anim(parent,t); return
+            for v in self._ordered_neighbors(u):
+                if v not in visited:
+                    visited.add(v); parent[v]=u; q.append(v)
+            yield
+
+    # ----- A* -----
+    def _gen_astar(self):
+        G=self.lab.get_grafo()
+        s=self.lab.inicio; t=self.lab.fim
+        def h(a,b): return abs(a[0]-b[0])+abs(a[1]-b[1])
+        g={s:0}; parent={s:None}
+        openh=[(h(s,t),0,s)]; closed=set()
+        while openh:
+            _,gc,u=heapq.heappop(openh)
+            if u in closed: continue
+            closed.add(u)
+            caminho=self._path_parent(parent, tuple(self.robo.posicao), u)
+            yield from self._gen_caminho(caminho)
+            if u==t: self._finaliza_anim(parent,t); return
+            for v in self._ordered_neighbors(u):
+                cand=gc+1
+                if cand < g.get(v,1e9):
+                    g[v]=cand; parent[v]=u
+                    heapq.heappush(openh,(cand+h(v,t),cand,v))
+            yield
+
+    # ----- Wavefront -----
+    def _gen_wavefront(self):
+        from collections import deque
+        G=self.lab.get_grafo()
+        s=self.lab.inicio; t=self.lab.fim
+        dist={t:0}; q=deque([t])
+        self.busca_visitados.clear(); self.busca_fronteira={t}
+        while q:
+            u=q.popleft(); self.busca_fronteira.discard(u); self.busca_visitados.add(u); yield
+            for v in G.neighbors(u):
+                if v not in dist:
+                    dist[v]=dist[u]+1; q.append(v); self.busca_fronteira.add(v); yield
+        if s not in dist: self.busca_visitados.clear(); self.busca_fronteira.clear(); return
+        self.busca_visitados.clear(); self.busca_fronteira.clear()
+        path=[s]; cur=s
+        while cur!=t:
+            best=None; bestd=10**9
+            for v in G.neighbors(cur):
+                if v in dist and dist[v]<bestd:
+                    best=v; bestd=dist[v]
+            if best is None: break
+            yield from self._gen_caminho([cur,best])
+            cur=best; path.append(cur)
+        self.anim_path=path
+
+    # ---------- execução de política (animação) ----------
+    def _gen_executar_politica(self, max_steps=4000):
+        self.anim_path=[]; self.robo.posicao=list(self.lab.inicio); self.robo.direcao=0
+        trilha=[tuple(self.robo.posicao)]
+        steps=0; self.metricas={'moves':0,'t0':time.perf_counter()}
+        self.last_decision_info=None; self.planner_overlay=[]
+        while steps<max_steps and tuple(self.robo.posicao)!=self.lab.fim:
+            # overlay da rota proposta pelo planejador no passo atual
+            self.planner_overlay = self.robo.planner_path(self.planejador)
+
+            if self.modo_exec=='automatico':
+                a_sug,_ = self.robo.sugestao_por_planner(self.planejador)
+                a,info = a_sug, {'conf':1.0,'fallback':False,'sug':a_sug}
+            elif self.modo_exec=='nn-filter':
+                a, info = self._nn_decide()
+            else:
+                return
+            self.last_decision_info={'a_final':a, **info}
+
+            # histórico para próxima decisão
+            hot=np.zeros(4,np.float32); hot[a]=1.0
+            self.hist_queue.pop(0); self.hist_queue.append(hot)
+
+            self.robo.apply_action(a)
+            pos=tuple(self.robo.posicao)
+            if trilha[-1]!=pos: trilha.append(pos)
+            steps+=1
+            yield
+        self.anim_path=trilha
+
+    # ---------- logging ----------
+    def _registrar_csv(self, sucesso):
+        dur_ms=''; moves=0
+        if self.metricas and 't0' in self.metricas:
+            dur_ms = int((time.perf_counter()-self.metricas['t0'])*1000)
+            moves  = int(self.metricas.get('moves',0))
+        path_len = len(self.anim_path)-1 if self.anim_path else -1
+        row=[time.strftime('%Y-%m-%d %H:%M:%S'),
+             self.lab.linhas, self.lab.colunas, self.alg_geracao,
+             self.planejador, self.modo_exec, self.seed_atual,
+             int(bool(sucesso)), path_len, moves, dur_ms,
+             self.robo.p_sensor_flip, self.robo.p_slip_stay, self.robo.p_slip_turn]
+        with open(self.csv_path,'a',newline='',encoding='utf-8') as f:
+            csv.writer(f).writerow(row)
+        print(f"[LOG] resultados -> {self.csv_path}: {row}")
+
+    # ---------- desenho ----------
+    def _draw_maze(self):
+        self.tela.fill(BRANCO)
+        # paredes internas
+        for x,y,d in self.lab.paredes:
+            if d=='R':
+                pygame.draw.line(self.tela, PRETO, ((x+1)*CELL, y*CELL), ((x+1)*CELL, (y+1)*CELL), 3)
+            else:  # 'D'
+                pygame.draw.line(self.tela, PRETO, (x*CELL, (y+1)*CELL), ((x+1)*CELL, (y+1)*CELL), 3)
+        # borda
+        pygame.draw.rect(self.tela, PRETO, (0,0,LARGURA,5))
+        pygame.draw.rect(self.tela, PRETO, (0,ALTURA-5,LARGURA,5))
+        pygame.draw.rect(self.tela, PRETO, (0,0,5,ALTURA))
+        pygame.draw.rect(self.tela, PRETO, (LARGURA-5,0,5,ALTURA))
+        # inicio/fim
+        pygame.draw.rect(self.tela,(50,120,255),(self.lab.inicio[0]*CELL,self.lab.inicio[1]*CELL,CELL,CELL))
+        pygame.draw.rect(self.tela,(255,70,70),(self.lab.fim[0]*CELL,self.lab.fim[1]*CELL,CELL,CELL))
+
+        # overlays
+        overlay = pygame.Surface((LARGURA, ALTURA), pygame.SRCALPHA)
+        if self.show_waves:
+            for (x,y) in self.busca_visitados:
+                pygame.draw.rect(overlay, VISITADO_T, (x*CELL+2,y*CELL+2,CELL-4,CELL-4))
+            for (x,y) in self.busca_fronteira:
+                pygame.draw.rect(overlay, FRONTEIRA_T, (x*CELL+2,y*CELL+2,CELL-4,CELL-4))
+        if self.mostrar_caminho and self.caminho_ideal:
+            for (x,y) in self.caminho_ideal:
+                pygame.draw.rect(overlay, IDEAL_T, (x*CELL+2,y*CELL+2,CELL-4,CELL-4))
+        if self.planner_overlay:
+            for (x,y) in self.planner_overlay:
+                pygame.draw.rect(overlay, PROPOSTA_T, (x*CELL+4,y*CELL+4,CELL-8,CELL-8))
+        if self.anim_path:
+            for (x,y) in self.anim_path:
+                pygame.draw.rect(overlay, CAMINHO_T, (x*CELL+2,y*CELL+2,CELL-4,CELL-4))
+        self.tela.blit(overlay,(0,0))
+
+        # robô + barras dos sensores
+        self.robo.desenhar(self.tela, CELL)
+
+        # HUD decisão NN / automático
+        if self.last_decision_info:
+            box=pygame.Surface((LARGURA, 28), pygame.SRCALPHA)
+            box.fill((255,255,255,190))
+            a_final = A_NAMES[self.last_decision_info.get('a_final',0)]
+            sug     = A_NAMES[self.last_decision_info.get('sug',0)]
+            conf    = self.last_decision_info.get('conf',0.0)
+            fb      = self.last_decision_info.get('fallback',False)
+            msg=f"Planner={self.planejador.upper()} | Sug={sug} | NN={a_final} | conf={conf:.2f} | fallback={'SIM' if fb else 'não'}"
+            txt=self.font.render(msg,True,(0,0,0))
+            box.blit(txt,(8,4))
+            self.tela.blit(box,(0,0))
+
+    def _btn(self, surf, rect, label, active=False):
+        x,y,w,h = rect
+        c = AZUL2 if active else AZUL
+        pygame.draw.rect(surf,c,rect,border_radius=8)
+        pygame.draw.rect(surf,(255,255,255),rect,2,border_radius=8)
+        txt=self.font.render(label,True,BRANCO)
+        surf.blit(txt,(x+10,y+(h-txt.get_height())//2))
+
+    def _panel_left(self):
+        PAD=12; W=LARGURA_INFO
+        panel=pygame.Surface((W,4000), pygame.SRCALPHA); panel.fill(CINZA)
+        y=PAD
+        panel.blit(self.font_t.render("Informações",True,PRETO),(PAD,y)); y+=36
+
+        # estado/posição
+        direc=['Cima','Direita','Baixo','Esquerda'][self.robo.direcao]
+        txts=[f"Posição: {tuple(self.robo.posicao)}", f"Direção: {direc}",
+              f"Geração: {self.alg_geracao}", f"Planejador: {self.planejador}",
+              f"Modo: {self.modo_exec}"]
+        for t in txts:
+            panel.blit(self.font.render(t,True,PRETO),(PAD,y)); y+=24
+        y+=6
+
+        # sensores (ruidosos)
+        det=self.robo.detectar_paredes()
+        def sensor_line(nome, v):
+            color=(200,0,0) if v else (0,150,0)
+            label=self.font.render(f"{nome}:",True,PRETO); panel.blit(label,(PAD,y))
+            val=self.font.render("PAREDE" if v else "LIVRE", True, color)
+            panel.blit(val,(PAD+label.get_width()+8,y)); 
+            return y+label.get_height()
+        panel.blit(self.font.render("Sensores:",True,PRETO),(PAD,y)); y+=24
+        y=sensor_line("Frente",det['frente']); y=sensor_line("Esq",det['esquerda']); y=sensor_line("Dir",det['direita']); y+=8
+
+        # dicas
+        for t in ["Setas: mover/girar (modo manual)", "Espaço: iniciar protocolo (busca)", "E: executar política (auto/NN)"]:
+            panel.blit(self.font.render(t,True,(60,60,60)),(PAD,y)); y+=22
+        y+=6
+
+        # botões
+        self.button_rects={}
+        def add_btn(label,active=False):
+            nonlocal y
+            r=pygame.Rect(PAD,y,W-2*PAD,40)
+            self._btn(panel,(r.x,r.y,r.w,r.h),label,active); y+=48
+            return r
+        self.button_rects['novo']=add_btn("Novo Labirinto")
+        self.button_rects['alg']=add_btn(f"Geração: {self.alg_geracao}")
+        self.button_rects['planejador']=add_btn(f"Planejador: {self.planejador}")
+        self.button_rects['modo']=add_btn(f"Modo: {self.modo_exec}")
+        self.button_rects['caminho']=add_btn("Mostrar Caminho Ideal", active=self.mostrar_caminho)
+        self.button_rects['protocolo']=add_btn("Iniciar Protocolo (busca)")
+        self.button_rects['exec']=add_btn("Executar Política")
+        self.button_rects['nn']=add_btn("Carregar NN", active=bool(self.nn))
+        self.button_rects['toggle']=add_btn("Mostrar Overlays", active=self.show_waves)
+
+        self.left_h=y+PAD
+        max_scroll=max(0,self.left_h-ALTURA)
+        self.left_scroll=max(0,min(self.left_scroll,max_scroll))
+        view=pygame.Rect(0,self.left_scroll,W,ALTURA)
+        self.tela.blit(panel,(LARGURA,0),area=view)
+
+    def _panel_right(self):
+        PAD=12; W=LARGURA_HP
+        panel=pygame.Surface((W,4000), pygame.SRCALPHA); panel.fill((190,190,190))
+        y=PAD
+        panel.blit(self.font_t.render("Parâmetros",True,PRETO),(PAD,y)); y+=36
+
+        def draw_num(label, key, v, vmin, vmax, step):
+            nonlocal y
+            lab=self.font.render(label,True,PRETO); panel.blit(lab,(PAD,y)); 
+            val=self.font.render(f"{v:.3f}",True,(30,30,120)); panel.blit(val,(PAD+lab.get_width()+8,y))
+            y+=24
+            bx=W-PAD-22*2-8; minus=pygame.Rect(bx,y,22,24); plus=pygame.Rect(bx+22+8,y,22,24)
+            pygame.draw.rect(panel,AZUL,minus,border_radius=6); pygame.draw.rect(panel,AZUL,plus,border_radius=6)
+            panel.blit(self.font.render("–",True,BRANCO),(minus.x+7,minus.y+2))
+            panel.blit(self.font.render("+",True,BRANCO),(plus.x+7,plus.y+2))
+            self.param_rects[('num-',key)]=pygame.Rect(LARGURA+LARGURA_INFO+minus.x, minus.y-self.right_scroll, minus.w, minus.h)
+            self.param_rects[('num+',key)]=pygame.Rect(LARGURA+LARGURA_INFO+plus.x, plus.y-self.right_scroll, plus.w, plus.h)
+            y+=30
+
+        panel.blit(self.font.render("Ruído de sensores/ação:",True,PRETO),(PAD,y)); y+=24
+        draw_num("p_sensor_flip","p_sensor_flip", self.robo.p_sensor_flip, 0.0, 0.6, 0.01)
+        draw_num("p_slip_stay","p_slip_stay", self.robo.p_slip_stay, 0.0, 0.8, 0.01)
+        draw_num("p_slip_turn","p_slip_turn", self.robo.p_slip_turn, 0.0, 0.8, 0.01)
+
+        self.right_h=y+PAD
+        max_scroll=max(0,self.right_h-ALTURA)
+        self.right_scroll=max(0,min(self.right_scroll,max_scroll))
+        view=pygame.Rect(0,self.right_scroll,W,ALTURA)
+        self.tela.blit(panel,(LARGURA+LARGURA_INFO,0),area=view)
+
+        if self.right_h>ALTURA:
+            bar_w=6; base_x=LARGURA+LARGURA_INFO+W-bar_w-3
+            ratio=ALTURA/self.right_h; bar_h=max(30,int(ALTURA*ratio))
+            bar_y=int((ALTURA-bar_h)*(self.right_scroll/(self.right_h-ALTURA)))
+            pygame.draw.rect(self.tela,(180,180,180),(base_x,3,bar_w,ALTURA-6),border_radius=3)
+            pygame.draw.rect(self.tela,(120,120,120),(base_x,bar_y+3,bar_w,bar_h),border_radius=3)
+
+    # ---------- eventos ----------
+    def _click_left(self, pos):
+        if not self.button_rects: return
+        if self.button_rects['novo'].move(LARGURA, -self.left_scroll).collidepoint(pos):
+            self._novo_lab()
+        elif self.button_rects['alg'].move(LARGURA, -self.left_scroll).collidepoint(pos):
+            self._alternar_alg()
+        elif self.button_rects['planejador'].move(LARGURA, -self.left_scroll).collidepoint(pos):
+            self._alternar_planejador()
+        elif self.button_rects['modo'].move(LARGURA, -self.left_scroll).collidepoint(pos):
+            self._alternar_modo()
+        elif self.button_rects['caminho'].move(LARGURA, -self.left_scroll).collidepoint(pos):
+            self.mostrar_caminho = not self.mostrar_caminho
+        elif self.button_rects['protocolo'].move(LARGURA, -self.left_scroll).collidepoint(pos):
+            self.iniciar_protocolo()
+        elif self.button_rects['exec'].move(LARGURA, -self.left_scroll).collidepoint(pos):
+            if self.modo_exec=='nn-filter' and self.nn is None:
+                print("[NN] Nenhum modelo carregado. Use 'Carregar NN' antes de executar.")
+                return
+            self.anim_gen=self._gen_executar_politica()
+        elif self.button_rects['nn'].move(LARGURA, -self.left_scroll).collidepoint(pos):
+            self._nn_load()
+        elif self.button_rects['toggle'].move(LARGURA, -self.left_scroll).collidepoint(pos):
+            self.show_waves=not self.show_waves
+
+    def _click_right(self, pos):
+        for (kind,key),r in list(self.param_rects.items()):
+            if r.collidepoint(pos):
+                mult=10 if (pygame.key.get_mods() & pygame.KMOD_SHIFT) else 1
+                if   key=='p_sensor_flip':
+                    step=0.01*mult; self.robo.p_sensor_flip=max(0.0,min(0.6,self.robo.p_sensor_flip + (step if kind=='num+' else -step)))
+                elif key=='p_slip_stay':
+                    step=0.01*mult; self.robo.p_slip_stay=max(0.0,min(0.8,self.robo.p_slip_stay + (step if kind=='num+' else -step)))
+                elif key=='p_slip_turn':
+                    step=0.01*mult; self.robo.p_slip_turn=max(0.0,min(0.8,self.robo.p_slip_turn + (step if kind=='num+' else -step)))
+                break
+
+    def _handle_events(self):
+        for ev in pygame.event.get():
+            if ev.type==pygame.QUIT:
+                return False
+            elif ev.type==pygame.KEYDOWN:
+                if self.modo_exec=='manual':
+                    if ev.key==pygame.K_LEFT: self.robo.girar_esquerda()
+                    elif ev.key==pygame.K_RIGHT: self.robo.girar_direita()
+                    elif ev.key==pygame.K_UP: self._mover_seguro('F')
+                    elif ev.key==pygame.K_DOWN: self._mover_seguro('B')
+                if ev.key==pygame.K_SPACE: self.iniciar_protocolo()
+                if ev.key==pygame.K_e:
+                    if self.modo_exec=='nn-filter' and self.nn is None:
+                        print("[NN] Nenhum modelo carregado. Use 'Carregar NN' antes de executar.")
                     else:
-                        print("[NN] ERRO: treinar_nn_wavefront_stepper() não encontrado no Robo.")
-                        self.nn_stepper = None
-                else:
-                    print("[NN] Parando treino (WF-local).")
-                    self.nn_stepper = None
-            elif self.button_rects['train_dq'].collidepoint(pos):
-                # toggle treino Dyna-Q como stepper
-                if self.dq_stepper is None:
-                    print("[Dyna-Q] Iniciando treino em modo não-bloqueante...")
-                    stepper = getattr(self.robo, 'treinar_dyna_q_stepper', None)
-                    if callable(stepper):
-                        self.dq_stepper = stepper()  # generator
-                    else:
-                        print("[Dyna-Q] ERRO: treinar_dyna_q_stepper() não encontrado no Robo.")
-                        self.dq_stepper = None
-                else:
-                    print("[Dyna-Q] Parando treino.")
-                    self.dq_stepper = None
-            elif self.button_rects['exec_policy'].collidepoint(pos):
-                if self.modo_controle == 'manual':
-                    print("Selecione 'wf-slam', 'nn' ou 'dyna-q' no botão Modo.")
-                else:
-                    self.animacao_gen = self._gen_executar_politica()
-            return
+                        self.anim_gen=self._gen_executar_politica()
+            elif ev.type==pygame.MOUSEBUTTONDOWN:
+                x,y=pygame.mouse.get_pos()
+                if ev.button==1:
+                    if LARGURA < x < LARGURA+LARGURA_INFO: self._click_left((x,y))
+                    elif x >= LARGURA+LARGURA_INFO: self._click_right((x,y))
+                elif ev.button in (4,5):
+                    delta = -40 if ev.button==4 else 40
+                    x,y=pygame.mouse.get_pos()
+                    if LARGURA < x < LARGURA+LARGURA_INFO:
+                        self.left_scroll=max(0,min(max(0,self.left_h-ALTURA), self.left_scroll+delta))
+                    elif x >= LARGURA+LARGURA_INFO:
+                        self.right_scroll=max(0,min(max(0,self.right_h-ALTURA), self.right_scroll+delta))
+            elif ev.type==pygame.MOUSEWHEEL:
+                delta=-ev.y*40
+                x,y=pygame.mouse.get_pos()
+                if LARGURA < x < LARGURA+LARGURA_INFO:
+                    self.left_scroll=max(0,min(max(0,self.left_h-ALTURA), self.left_scroll+delta))
+                elif x >= LARGURA+LARGURA_INFO:
+                    self.right_scroll=max(0,min(max(0,self.right_h-ALTURA), self.right_scroll+delta))
+        return True
 
-        # Clique no painel direito
-        if pos[0] >= LARGURA + LARGURA_INFO and self.param_rects:
-            mods = pygame.key.get_mods()
-            mult = 10 if (mods & pygame.KMOD_SHIFT) else 1
-            for (kind, key), r in list(self.param_rects.items()):
-                if r.collidepoint(pos):
-                    if kind == 'num-':
-                        spec = next(s for s in self.hp_specs_num if s[1]==key)
-                        is_float = (spec[0] == 'f')
-                        step = spec[4] * mult
-                        cur = self.robo.hp[key]
-                        newv = self._hp_clamp_round(cur - step, spec[2], spec[3], spec[4], is_float)
-                        self.robo.set_hparams(**{key: newv})
-                    elif kind == 'num+':
-                        spec = next(s for s in self.hp_specs_num if s[1]==key)
-                        is_float = (spec[0] == 'f')
-                        step = spec[4] * mult
-                        cur = self.robo.hp[key]
-                        newv = self._hp_clamp_round(cur + step, spec[2], spec[3], spec[4], is_float)
-                        self.robo.set_hparams(**{key: newv})
-                    elif kind == 'bool':
-                        if key in self.robo.hp:
-                            self.robo.set_hparams(**{key: (not bool(self.robo.hp[key]))})
-                        else:
-                            setattr(self, key, not bool(getattr(self, key)))
-                    elif kind == 'btn':
-                        if key == 'save_q':
-                            self.robo.save_q()
-                        elif key == 'load_q':
-                            self.robo.load_q()
-                        elif key == 'save_hp':
-                            self.save_hp_json()
-                        elif key == 'load_hp':
-                            self.load_hp_json()
-                    break
+    # ---------- loop principal ----------
+    def run(self):
+        running=True
+        while running:
+            running = self._handle_events()
 
-    # =============================================
-    # LOOP PRINCIPAL
-    # =============================================
-
-    def executar(self):
-        rodando = True
-        while rodando:
-            rodando = self.tratar_eventos()
-
-            # Avança treinos não-bloqueantes sem travar a UI
-            if self.nn_stepper is not None:
+            if self.anim_gen is not None:
+                finished=False
                 try:
-                    for _ in range(3):  # poucos passos por frame
-                        next(self.nn_stepper)
+                    for _ in range(6):
+                        next(self.anim_gen)
                 except StopIteration:
-                    print("[NN] Treino (WF-local) finalizado.")
-                    self.nn_stepper = None
+                    finished=True
+                    self.anim_gen=None
+                if finished:
+                    sucesso = bool(self.anim_path) and self.anim_path[-1]==self.lab.fim
+                    self._registrar_csv(sucesso)
 
-            if self.dq_stepper is not None:
-                try:
-                    for _ in range(6):  # Dyna-Q costuma ser leve
-                        next(self.dq_stepper)
-                except StopIteration:
-                    print("[Dyna-Q] Treino finalizado.")
-                    self.dq_stepper = None
-
-            # Animação de resolução
-            if self.animacao_gen is not None:
-                terminou = False
-                try:
-                    for _ in range(self.passos_por_frame):
-                        next(self.animacao_gen)
-                except StopIteration:
-                    terminou = True
-                    self.animacao_gen = None
-
-                if terminou:
-                    sucesso = bool(self.anim_path) and self.anim_path[-1] == self.labirinto.fim
-                    self._registrar_resolucao_csv(sucesso)
-
-            self.desenhar_labirinto()
+            self._draw_maze()
+            self._panel_left()
+            self._panel_right()
             pygame.display.flip()
-            self.relogio.tick(60)
-
+            self.clock.tick(60)
         pygame.quit()
 
-
-# =============================================
-# INICIALIZAÇÃO DO PROGRAMA
-# =============================================
-
-if __name__ == "__main__":
-    simulador = SimuladorLabirinto()
-    simulador.executar()
+if __name__=="__main__":
+    SimuladorLabirinto().run()

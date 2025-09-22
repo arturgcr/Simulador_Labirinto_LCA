@@ -1,0 +1,12 @@
+digraph G {
+  rankdir=LR; node [shape=box, style=rounded];
+  Gen [label="Gerador de Labirinto\n(Prim/Kruskal/Growing-Tree)"];
+  Planner [label="Planner\n(BFS/DFS/A*/Wavefront)"];
+  Feats [label="Features\nPatch 9×9 + Tabular"];
+  NN [label="NN-Filter\nCNN+MLP\n(conf_min + máscara)"];
+  Act [label="Ação Final"];
+  Env [label="Ambiente\nRuído Sensores + Slip"];
+  Log [label="Logs\n(passos, colisões, tempo)"];
+  Gen -> Planner -> Feats -> NN -> Act -> Env -> Log;
+  Planner -> Act [style=dashed, label="fallback"];
+}
