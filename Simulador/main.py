@@ -15,17 +15,15 @@ import os, time, csv, random, heapq, json
 import pygame
 import numpy as np
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
 
-from include.labirinto import Labirinto
-from include.robo import Robo, A_FRENTE, A_ESQ, A_DIR, A_TRAS
+from simlab.maze.maze import Labirinto
+from simlab.robot.robot import Robo, A_FRENTE, A_ESQ, A_DIR, A_TRAS
 
 # ================= UI / Layout =================
-LARGURA, ALTURA = 750, 750
+LARGURA, ALTURA = 800, 800
 LARGURA_INFO = 220     # painel esquerdo (infos/botões)
 LARGURA_HP   = 220     # painel direito (parâmetros)
-LINHAS, COLUNAS = 25, 25
+LINHAS, COLUNAS = 100, 100
 CELL = min(LARGURA // COLUNAS, ALTURA // LINHAS)
 
 BRANCO=(255,255,255); PRETO=(0,0,0); CINZA=(205,205,205)
@@ -33,36 +31,12 @@ AZUL=(50,100,255); AZUL2=(90,140,255); VERDE=(40,180,80); VERM=(230,60,60)
 VISITADO_T=(0,160,255,80); FRONTEIRA_T=(255,215,0,120); CAMINHO_T=(150,50,255,130)
 IDEAL_T=(255,0,0,110); PROPOSTA_T=(255,215,0,100)
 A_NAMES = ['FRENTE','ESQ','DIR','TRAS']
+ANIMAR_GERACAO = True   # coloque False para pular a animação
+FPS_GERACAO = 60        # velocidade da animação
 
 # ================= NN Filter =================
-class NNFilter(nn.Module):
-    def __init__(self, patch_channels=3, patch_size=9, tab_in=4+1+4+16, hidden=128):
-        """
-        tab_in:
-          - 4 one-hot ação sugerida pelo planejador
-          - 1 delta_dist (normalizado)
-          - 4 orientação one-hot
-          - 16 histórico (k=4 ações one-hot concatenadas)
-        """
-        super().__init__()
-        self.cnn = nn.Sequential(
-            nn.Conv2d(patch_channels,16,3,padding=1), nn.ReLU(),
-            nn.Conv2d(16,32,3,padding=1), nn.ReLU(),
-        )
-        feat_cnn = 32*patch_size*patch_size
-        self.mlp_tab = nn.Sequential(
-            nn.Linear(tab_in,64), nn.ReLU(),
-            nn.Linear(64,64), nn.ReLU()
-        )
-        self.fc = nn.Sequential(
-            nn.Linear(feat_cnn+64, hidden), nn.ReLU(), nn.Dropout(0.1),
-            nn.Linear(hidden, 4)
-        )
-    def forward(self, patch, tab):
-        x1 = self.cnn(patch).flatten(1)
-        x2 = self.mlp_tab(tab)
-        z = torch.cat([x1,x2], dim=1)
-        return self.fc(z)
+# NNFilter movido para simlab.nn.filter
+from simlab.nn.filter import NNFilter
 
 # ================= Simulador =================
 class SimuladorLabirinto:
@@ -75,28 +49,45 @@ class SimuladorLabirinto:
         self.font = pygame.font.Font(None, 28)
         self.font_t = pygame.font.Font(None, 36)
 
-        # estado
+        # --- flags/estado base (antes de qualquer draw/panel!) ---
         self.alg_geracao = 'prim'                 # prim | kruskal | growing_tree
-        self.planejador = 'wavefront'             # dfs | bfs | a* | wavefront
-        self.modo_exec = 'manual'                 # manual | automatico | nn-filter
+        self.planejador  = 'wavefront'            # dfs | bfs | a* | wavefront
+        self.modo_exec   = 'manual'               # manual | automatico | nn-filter
         self.show_waves = True
         self.mostrar_caminho = False
 
-        # mundo
-        self.lab = Labirinto(LINHAS, COLUNAS, self.alg_geracao)
+        # --- UI placeholders usados por _panel_left/_panel_right ---
+        self.button_rects = {}
+        self.param_rects  = {}
+        self.left_scroll = 0
+        self.right_scroll = 0
+        self.left_h = 0
+        self.right_h = 0
+
+        # --- NN precisa existir antes de qualquer draw que consulte 'nn' ---
+        self.nn = None
+        self.nn_conf_threshold = 0.50
+        self.hist_queue = [np.zeros(4, np.float32) for _ in range(4)]
+
+        # --- seeds ---
+        self.seed_atual = random.randrange(1, 2**31-1)
+        random.seed(self.seed_atual); np.random.seed(self.seed_atual)
+
+        # --- mundo ---
+        self.lab  = Labirinto(LINHAS, COLUNAS, self.alg_geracao)
         self.robo = Robo(self.lab.inicio, self.lab)
         self.caminho_ideal = self._resolver_ideal()
 
-        # protocolo (animação)
+        # --- protocolo/overlays ---
         self.anim_gen = None
         self.anim_path = []
-        self.busca_visitados=set()
-        self.busca_fronteira=set()
-        self.metricas=None
-        self.last_decision_info=None  # HUD NN
-        self.planner_overlay=[]       # rota proposta no passo corrente
+        self.busca_visitados = set()
+        self.busca_fronteira = set()
+        self.metricas = None
+        self.last_decision_info = None
+        self.planner_overlay = []
 
-        # resultados
+        # --- logging ---
         os.makedirs(os.path.join('Simulador - Pygame','data'), exist_ok=True)
         self.csv_path = os.path.join('Simulador - Pygame','resultados.csv')
         if not os.path.exists(self.csv_path):
@@ -105,19 +96,8 @@ class SimuladorLabirinto:
                                         'planejador','modo','seed','sucesso','path_len',
                                         'moves','dur_ms','p_sensor_flip','p_slip_stay','p_slip_turn'])
 
-        # UI
-        self.button_rects = {}
-        self.param_rects = {}
-        self.left_scroll=0; self.right_scroll=0
-        self.left_h=0; self.right_h=0
-
-        # NN
-        self.nn=None; self.nn_conf_threshold=0.50
-        self.hist_queue=[np.zeros(4,np.float32) for _ in range(4)]
-
-        # seeds
-        self.seed_atual = random.randrange(1,2**31-1)
-        random.seed(self.seed_atual); np.random.seed(self.seed_atual)
+        # >>> NÃO chame _panel_left/_panel_right aqui <<<
+        # A animação de geração fica em _novo_lab(), não no __init__.
 
     # ---------- util ideal ----------
     def _resolver_ideal(self):
@@ -131,18 +111,17 @@ class SimuladorLabirinto:
     # ---------- util NN ----------
     def _nn_load(self, path=None):
         if path is None:
-            path = os.path.join('Simulador - Pygame','models','nn_filter.pth')
-            if not os.path.exists(path):
-                path = os.path.join('models','nn_filter.pth')
-        if not os.path.exists(path):
+            # tenta em ./models
+            path = os.path.join('models','nn_filter.pth')
+        try:
+            from simlab.nn.filter import load_model
+            self.nn = load_model(path)
+            print(f"[NN] carregado: {path}")
+            return True
+        except FileNotFoundError:
             print(f"[NN] pesos não encontrados: {path}")
             return False
-        self.nn = NNFilter()
-        sd = torch.load(path, map_location='cpu')
-        self.nn.load_state_dict(sd, strict=True)
-        self.nn.eval()
-        print(f"[NN] carregado: {path}")
-        return True
+
 
     def _build_features(self):
         patch = self.robo.patch_9x9_triclasse()  # [3,9,9]
@@ -173,19 +152,40 @@ class SimuladorLabirinto:
         return a, {'conf':conf, 'fallback':fb, 'sug':a_fallback}
 
     # ---------- geração/estado ----------
-    def _novo_lab(self):
-        self.lab = Labirinto(LINHAS, COLUNAS, self.alg_geracao)
+    def _novo_lab(self, animar=None):
+        if animar is None:
+            animar = ANIMAR_GERACAO
+
+        # --- (re)cria mundo ---
+        self.lab  = Labirinto(LINHAS, COLUNAS, self.alg_geracao)
         self.robo = Robo(self.lab.inicio, self.lab)
         self.caminho_ideal = self._resolver_ideal()
-        self.anim_gen=None; self.anim_path=[]; self.busca_visitados.clear(); self.busca_fronteira.clear()
-        self.metricas=None; self.last_decision_info=None
-        self.hist_queue=[np.zeros(4,np.float32) for _ in range(4)]
-        self.planner_overlay=[]
+
+        # --- limpa estados/overlays ---
+        self.anim_gen = None
+        self.anim_path = []
+        self.busca_visitados.clear()
+        self.busca_fronteira.clear()
+        self.metricas = None
+        self.last_decision_info = None
+        self.hist_queue = [np.zeros(4, np.float32) for _ in range(4)]
+        self.planner_overlay = []
+
+        # --- animação opcional da geração ---
+        if animar:
+            for _ in self.lab.gerar_animado():
+                self._draw_maze()
+                self._panel_left()
+                self._panel_right()
+                pygame.display.flip()
+                pygame.event.pump()
+                self.clock.tick(FPS_GERACAO)
+
 
     def _alternar_alg(self):
-        order=['prim','kruskal','growing_tree']
-        self.alg_geracao = order[(order.index(self.alg_geracao)+1)%len(order)]
-        self._novo_lab()
+        order = ['prim','kruskal','growing_tree']
+        self.alg_geracao = order[(order.index(self.alg_geracao)+1) % len(order)]
+        self._novo_lab(animar=ANIMAR_GERACAO)
 
     def _alternar_planejador(self):
         order=['dfs','bfs','a*','wavefront']
@@ -264,42 +264,54 @@ class SimuladorLabirinto:
     def _gen_dfs(self):
         G=self.lab.get_grafo()
         s=self.lab.inicio; t=self.lab.fim
-        visited={s}; parent={s:None}; stack=[s]
-        while stack:
-            u=stack[-1]
-            if u==t: self._finaliza_anim(parent,t); return
-            nxt=None
-            for v in self._ordered_neighbors(u):
-                if v not in visited:
-                    nxt=v; break
-            if nxt is not None:
-                yield from self._gen_caminho([u,nxt])
-                visited.add(nxt); parent[nxt]=u; stack.append(nxt)
-            else:
-                pai=parent[u]
-                if pai is None: self._finaliza_anim(parent,u); return
-                yield from self._gen_caminho([u,pai]); stack.pop()
+        from simlab.search import dfs as _algo
+        if '_gen_dfs'=='_gen_dfs':
+            # ordem de vizinhos compatível com UI
+            order = self._ordered_neighbors
+            path = _algo.dfs_path(G, s, t, neighbor_order=order)
+        else:
+            path = _algo.dfs_path(G, s, t)
+        if not path:
+            return
+        # anima caminho
+        for i in range(len(path)-1):
+            yield from self._gen_caminho([path[i], path[i+1]])
+        self.anim_path=path
 
-    # ----- BFS -----
     def _gen_bfs(self):
-        from collections import deque
         G=self.lab.get_grafo()
         s=self.lab.inicio; t=self.lab.fim
-        q=deque([s]); visited={s}; parent={s:None}
-        while q:
-            u=q.popleft()
-            caminho = self._path_parent(parent, tuple(self.robo.posicao), u)
-            yield from self._gen_caminho(caminho)
-            if u==t: self._finaliza_anim(parent,t); return
-            for v in self._ordered_neighbors(u):
-                if v not in visited:
-                    visited.add(v); parent[v]=u; q.append(v)
-            yield
+        from simlab.search import bfs as _algo
+        if '_gen_bfs'=='_gen_dfs':
+            # ordem de vizinhos compatível com UI
+            order = self._ordered_neighbors
+            path = _algo.bfs_path(G, s, t, neighbor_order=order)
+        else:
+            path = _algo.bfs_path(G, s, t)
+        if not path:
+            return
+        # anima caminho
+        for i in range(len(path)-1):
+            yield from self._gen_caminho([path[i], path[i+1]])
+        self.anim_path=path
 
-    # ----- A* -----
     def _gen_astar(self):
         G=self.lab.get_grafo()
         s=self.lab.inicio; t=self.lab.fim
+        from simlab.search import astar as _algo
+        if '_gen_astar'=='_gen_dfs':
+            # ordem de vizinhos compatível com UI
+            order = self._ordered_neighbors
+            path = _algo.astar_path(G, s, t, neighbor_order=order)
+        else:
+            path = _algo.astar_path(G, s, t)
+        if not path:
+            return
+        # anima caminho
+        for i in range(len(path)-1):
+            yield from self._gen_caminho([path[i], path[i+1]])
+        self.anim_path=path
+
         def h(a,b): return abs(a[0]-b[0])+abs(a[1]-b[1])
         g={s:0}; parent={s:None}
         openh=[(h(s,t),0,s)]; closed=set()
@@ -319,30 +331,22 @@ class SimuladorLabirinto:
 
     # ----- Wavefront -----
     def _gen_wavefront(self):
-        from collections import deque
         G=self.lab.get_grafo()
         s=self.lab.inicio; t=self.lab.fim
-        dist={t:0}; q=deque([t])
-        self.busca_visitados.clear(); self.busca_fronteira={t}
-        while q:
-            u=q.popleft(); self.busca_fronteira.discard(u); self.busca_visitados.add(u); yield
-            for v in G.neighbors(u):
-                if v not in dist:
-                    dist[v]=dist[u]+1; q.append(v); self.busca_fronteira.add(v); yield
-        if s not in dist: self.busca_visitados.clear(); self.busca_fronteira.clear(); return
-        self.busca_visitados.clear(); self.busca_fronteira.clear()
-        path=[s]; cur=s
-        while cur!=t:
-            best=None; bestd=10**9
-            for v in G.neighbors(cur):
-                if v in dist and dist[v]<bestd:
-                    best=v; bestd=dist[v]
-            if best is None: break
-            yield from self._gen_caminho([cur,best])
-            cur=best; path.append(cur)
+        from simlab.search import wavefront as _algo
+        if '_gen_wavefront'=='_gen_dfs':
+            # ordem de vizinhos compatível com UI
+            order = self._ordered_neighbors
+            path = _algo.wavefront_path(G, s, t, neighbor_order=order)
+        else:
+            path = _algo.wavefront_path(G, s, t)
+        if not path:
+            return
+        # anima caminho
+        for i in range(len(path)-1):
+            yield from self._gen_caminho([path[i], path[i+1]])
         self.anim_path=path
 
-    # ---------- execução de política (animação) ----------
     def _gen_executar_politica(self, max_steps=4000):
         self.anim_path=[]; self.robo.posicao=list(self.lab.inicio); self.robo.direcao=0
         trilha=[tuple(self.robo.posicao)]
@@ -493,7 +497,7 @@ class SimuladorLabirinto:
         self.button_rects['caminho']=add_btn("Mostrar Caminho Ideal", active=self.mostrar_caminho)
         self.button_rects['protocolo']=add_btn("Iniciar Protocolo (busca)")
         self.button_rects['exec']=add_btn("Executar Política")
-        self.button_rects['nn']=add_btn("Carregar NN", active=bool(self.nn))
+        self.button_rects['nn'] = add_btn("Carregar NN", active=bool(getattr(self, 'nn', None)))
         self.button_rects['toggle']=add_btn("Mostrar Overlays", active=self.show_waves)
 
         self.left_h=y+PAD
@@ -615,28 +619,32 @@ class SimuladorLabirinto:
 
     # ---------- loop principal ----------
     def run(self):
-        running=True
+        running = True
         while running:
             running = self._handle_events()
 
+            # avança animações (busca/política)
             if self.anim_gen is not None:
-                finished=False
+                finished = False
                 try:
-                    for _ in range(6):
+                    for _ in range(6):  # passos por frame (ajuste se quiser)
                         next(self.anim_gen)
                 except StopIteration:
-                    finished=True
-                    self.anim_gen=None
+                    finished = True
+                    self.anim_gen = None
                 if finished:
-                    sucesso = bool(self.anim_path) and self.anim_path[-1]==self.lab.fim
+                    sucesso = bool(self.anim_path) and self.anim_path[-1] == self.lab.fim
                     self._registrar_csv(sucesso)
 
+            # desenha UI
             self._draw_maze()
             self._panel_left()
             self._panel_right()
             pygame.display.flip()
             self.clock.tick(60)
+
         pygame.quit()
+
 
 if __name__=="__main__":
     SimuladorLabirinto().run()

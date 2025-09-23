@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 treino_nn_filter.py — Treina a rede NNFilter (CPU) usando professor Wavefront (no grafo “verdade”).
-Gera: Simulador - Pygame/models/nn_filter.pth
+Gera: models/nn_filter.pth
 
 Exemplo:
   python "Simulador - Pygame/treino_nn_filter.py" --episodes 60 --n 15 --epochs 8 --seed 1337 ^
@@ -13,6 +13,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
+from simlab.nn.filter import NNFilter
 
 from include.labirinto import Labirinto
 
@@ -158,26 +159,7 @@ def patch_from_graph(G, pos, size=9):
     return C
 
 # ---------- Modelo NN (MESMO do benchmark: Dropout é o índice 2) ----------
-class NNFilter(nn.Module):
-    def __init__(self, patch_channels=3, patch_size=9, tab_in=4+1+4+16, hidden=128):
-        super().__init__()
-        self.cnn = nn.Sequential(
-            nn.Conv2d(patch_channels,16,3,padding=1), nn.ReLU(),
-            nn.Conv2d(16,32,3,padding=1), nn.ReLU(),
-        )
-        feat_cnn = 32*patch_size*patch_size
-        self.mlp_tab = nn.Sequential(
-            nn.Linear(tab_in,64), nn.ReLU(),
-            nn.Linear(64,64), nn.ReLU()
-        )
-        self.fc = nn.Sequential(
-            nn.Linear(feat_cnn+64, hidden), nn.ReLU(),
-            nn.Dropout(0.1),
-            nn.Linear(hidden, 4)
-        )
-    def forward(self, p, t):
-        x1=self.cnn(p).flatten(1); x2=self.mlp_tab(t)
-        return self.fc(torch.cat([x1,x2],dim=1))
+
 
 # ---------- Features (compatíveis com benchmark: TAB = 25D) ----------
 def build_features(G, cur, d, goal, hist_queue, rng, p_sensor_flip):

@@ -23,7 +23,7 @@ except Exception:
     nn = None
     TORCH_OK = False
 
-from include.labirinto import Labirinto
+from simlab.maze.maze import Labirinto
 
 # -------- util --------
 A_F, A_L, A_R, A_B = 0, 1, 2, 3
